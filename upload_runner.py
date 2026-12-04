@@ -14,6 +14,7 @@ from torrent_metainfo import verify_completed
 from upload_sites import BrowserSite
 from upload_notifications import UploadNotifications, safe_error
 from upload_schedule import UploadSchedule
+from upload_cache import SourceCache
 
 
 def upload_browser_needs_images(app):
@@ -81,9 +82,13 @@ class UploadSession:
     async def close(self):
         if self.browser is not None:
             log_event('browser_close')
-            self.app.kill_specific_browser()
-            await self.app.cleanup_profile()
-            self.app.kill_xvfb()
+            if not self.app.kill_specific_browser():
+                return
+            self.adapters.clear()
+            self.browser = None
+            self._first_tab_used = False
+            if await self.app.cleanup_profile():
+                self.app.kill_xvfb()
 
 
 async def prepare_job(app, session, node, source_hash, details_url, zone, target_site=None):
@@ -172,6 +177,9 @@ async def run_cycle(app, active_nodes):
     recheck_wait = cfg.get('recheck_wait_seconds', 120)
     if type(recheck_wait) is not int or not 0 <= recheck_wait <= 1800:
         raise UploadBlocked('Recheck wait must be an integer from 0 to 1800 seconds')
+    cache_mb = cfg.get('source_cache_max_mb', 16)
+    if type(cache_mb) is not int or not 0 <= cache_mb <= 128:
+        raise UploadBlocked('Source cache budget must be an integer from 0 to 128 MiB')
     started = monotonic()
     ledger = ledger_for(app)
     notices = UploadNotifications(app, ledger)
@@ -186,7 +194,7 @@ async def run_cycle(app, active_nodes):
     discovered = 0
     queued = 0
     status = 'completed'
-    source_cache = {}
+    source_cache = SourceCache(cache_mb * 1024 * 1024)
     source_errors = set()
     schedule = UploadSchedule(ledger.store)
     discovery = None
@@ -312,10 +320,13 @@ async def run_cycle(app, active_nodes):
                         log_event('stage', node=node.name, source_hash=source_hash, stage='read_source_' + zone)
                         client = client_for(app, node)
                         source_adapter = await session.adapter('BEARBIT')
-                        if cache_key not in source_cache:
+                        cached = source_cache.get(cache_key)
+                        if cached is None:
                             metadata, content = await source_adapter.read_source(url, source_hash, zone)
-                            source_cache[cache_key] = (deepcopy(metadata), content)
-                        metadata, content = source_cache[cache_key]
+                            source_cache.put(cache_key, (deepcopy(metadata), content))
+                        else:
+                            metadata, content = cached
+                        cached = None
                         metadata = deepcopy(metadata)
                         rules = select_rules(cfg.get('rules', []), metadata)
                     except Exception as exc:
@@ -427,9 +438,12 @@ async def run_cycle(app, active_nodes):
     finally:
         try:
             try:
-                if discovery is not None:
-                    await discovery.aclose()
-                await session.close()
+                try:
+                    if discovery is not None:
+                        await discovery.aclose()
+                finally:
+                    source_cache.clear()
+                    await session.close()
             except BaseException:
                 status = 'failed'
                 raise

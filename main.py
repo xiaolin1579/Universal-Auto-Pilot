@@ -13650,6 +13650,381 @@ async def _persist_cross_seed_linking():
     return await save_mapping(updated_mapping)
 
 
+async def close_cycle_browser():
+    """Wait for known browser tasks before releasing the tracked profile/display."""
+    global browser_instance
+    current = asyncio.current_task()
+    tasks = [task for task in asyncio.all_tasks()
+             if task is not current and not task.done()
+             and "handle_thanks_click" in getattr(task.get_coro(), "__qualname__", "")]
+    if tasks:
+        _, pending = await asyncio.wait(tasks, timeout=10)
+        if pending:
+            print("⏳ [Memory] Browser tasks still running; keep browser/profile/display")
+            return False
+    try:
+        if not kill_specific_browser():
+            return False
+        browser_instance = None
+        if not await cleanup_profile():
+            return False
+        kill_xvfb()
+        return True
+    except Exception as exc:
+        print(f"⚠️ [Memory] Browser cleanup deferred: {type(exc).__name__}")
+        return False
+
+
+async def build_live_cross_seed_targets(active_nodes):
+    # โหลด mapping
+    mapping_data = await load_mapping()
+
+    # สร้าง inventory จาก torrent ที่อยู่บน node ปัจจุบัน
+    live_hashes = set()
+    source_inventory = {}
+    inventory_nodes_ok = 0
+    inventory_nodes_failed = 0
+    inventory_nodes_expected = len(active_nodes)
+
+    for node_entry in active_nodes:
+        if isinstance(node_entry, (tuple, list)):
+            node_obj = node_entry[0] if node_entry else None
+            node_cfg = (
+                node_entry[1]
+                if len(node_entry) > 1
+                and isinstance(node_entry[1], dict)
+                else {}
+            )
+        else:
+            node_obj = node_entry
+            node_cfg = {}
+
+        node_name = getattr(
+            node_obj, "name", "Unknown"
+        )
+
+        if node_obj is None:
+            inventory_nodes_failed += 1
+            print(
+                "⚠️ [Cross-Seed Inventory] "
+                "พบ Node entry ที่ไม่มี node object"
+            )
+            continue
+
+        get_torrents = getattr(
+            node_obj, "get_all_torrents_info", None
+        )
+
+        if not callable(get_torrents):
+            inventory_nodes_failed += 1
+            print(
+                f"⚠️ [Cross-Seed Inventory] [{node_name}] "
+                "ไม่มี get_all_torrents_info()"
+            )
+            continue
+
+        try:
+            client_torrents = get_torrents()
+
+            if not isinstance(client_torrents, (list, tuple)):
+                inventory_nodes_failed += 1
+                print(
+                    f"⚠️ [Cross-Seed Inventory] [{node_name}] "
+                    "อ่าน inventory ไม่สำเร็จ "
+                    "(API failure / invalid response)"
+                )
+                continue
+
+            # --------------------------------------------
+            # Temporary per-node inventory.
+            # Do not modify global inventory until the
+            # entire node has been processed successfully.
+            # --------------------------------------------
+            node_live_hashes = set()
+            node_source_inventory = {}
+            node_hash_count = 0
+
+            for client_torrent in client_torrents:
+                if not isinstance(client_torrent, dict):
+                    raise TypeError(
+                        "Invalid torrent entry type"
+                    )
+
+                torrent_hash = str(
+                    client_torrent.get("hash") or ""
+                ).strip().upper()
+
+                if not re.fullmatch(
+                    r"(?:[0-9A-F]{40}|[0-9A-F]{64})",
+                    torrent_hash,
+                ):
+                    raise ValueError(
+                        "Torrent entry has invalid v1/v2 hash"
+                    )
+
+                if torrent_hash in node_live_hashes:
+                    raise ValueError(
+                        f"Duplicate hash in node inventory: {torrent_hash}"
+                    )
+
+                node_live_hashes.add(torrent_hash)
+                node_hash_count += 1
+
+                # Mapping currently stores v1 SHA1 hashes only.
+                # Keep v2 hashes in the live-presence set, but do
+                # not treat them as v1 Cross-Seed source records.
+                if len(torrent_hash) != 40:
+                    continue
+
+                # Only fully completed torrents are valid
+                # Cross-Seed sources.
+                try:
+                    source_size = int(
+                        client_torrent.get("size_bytes") or 0
+                    )
+                    amount_left = int(
+                        client_torrent.get("amount_left", -1)
+                    )
+                    progress = float(
+                        client_torrent.get("progress", 0.0)
+                    )
+                except (
+                    TypeError,
+                    ValueError,
+                    OverflowError
+                ):
+                    continue
+
+                if (
+                    source_size > 0
+                    and amount_left == 0
+                    and progress >= 0.999999
+                    and str(
+                        client_torrent.get("save_path") or ""
+                    ).strip()
+                ):
+                    node_source_inventory.setdefault(
+                        torrent_hash,
+                        [],
+                    ).append({
+                        "node": node_obj,
+                        "n_cfg": node_cfg,
+                        "torrent": client_torrent,
+                        "node_name": str(node_name),
+                    })
+
+            # --------------------------------------------
+            # Atomic commit: reached only after all
+            # torrent entries were processed successfully.
+            # --------------------------------------------
+            live_hashes.update(node_live_hashes)
+
+            for torrent_hash, source_records in (
+                node_source_inventory.items()
+            ):
+                committed_records = source_inventory.setdefault(
+                    torrent_hash,
+                    [],
+                )
+                if not isinstance(committed_records, list):
+                    raise TypeError(
+                        "Global source inventory candidate list is invalid"
+                    )
+                committed_records.extend(source_records)
+
+            inventory_nodes_ok += 1
+
+            print(
+                f"🔎 [Cross-Seed Inventory] [{node_name}] "
+                f"อ่านได้ {len(client_torrents)} torrents | "
+                f"มี hash {node_hash_count} รายการ"
+            )
+
+        except Exception as inventory_error:
+            inventory_nodes_failed += 1
+
+            print(
+                f"⚠️ [Cross-Seed Inventory] [{node_name}] "
+                f"{type(inventory_error).__name__}: "
+                f"{inventory_error} "
+                "| discard temporary inventory"
+            )
+
+    if (
+        inventory_nodes_expected == 0
+        or inventory_nodes_ok != inventory_nodes_expected
+        or inventory_nodes_failed != 0
+    ):
+        # Fail closed: ไม่ใช้ mapping เก่าเมื่ออ่าน inventory ไม่ได้เลย
+        print(
+            "❌ [Cross-Seed] อ่าน Inventory ไม่ครบทุก active node "
+            "จึงยกเลิก Cross-Seed รอบนี้"
+        )
+        cross_seed_targets = []
+
+    else:
+        print(
+            f"🔎 [Cross-Seed Inventory] "
+            f"รวม {len(live_hashes)} unique hashes "
+            f"จาก {inventory_nodes_ok} node(s)"
+        )
+
+        cross_seed_targets = build_cross_seed_targets(
+            mapping_data,
+            max_targets=10,
+            active_hashes=live_hashes,
+            source_inventory=source_inventory,
+        )
+    return cross_seed_targets
+
+
+async def run_search_cycle(active_nodes, SET, global_clean, cycle_mode):
+    from upload_logging import log_event as log_upload_event
+    stealth_args = SET.get("stealth_args", {})
+    cross_seed_targets = (
+        await build_live_cross_seed_targets(active_nodes)
+        if cycle_mode == "cross_seed" else []
+    )
+    if CFG.get('AUTO_UPLOAD', {}).get('enable') is True:
+        log_upload_event('cycle_wait', stage='search', mode=cycle_mode)
+
+    if cycle_mode == "normal":
+
+        print(
+            "\n🔎 [Cycle Mode] NORMAL SEARCH "
+            "— configured sites and target_urls"
+        )
+
+        normal_result = await scrape_site_search_nodriver(
+            CFG=CFG,
+            SET=SET,
+            active_nodes=active_nodes,
+            stop_event=stop_event,
+            stealth_args=stealth_args,
+            global_clean=global_clean,
+            cross_seed_target=None,
+        )
+
+        if normal_result is True:
+            print(
+                "✅ [Normal Search] "
+                "Search routine finished."
+            )
+        else:
+            print(
+                "⚠️ [Normal Search] Unexpected result: "
+                f"{type(normal_result).__name__}"
+            )
+
+    else:
+
+        print("\n🎯 [Cycle Mode] CROSS-SEED")
+
+        if cross_seed_targets:
+            print(
+                f"\n🎯 เริ่ม Cross-seed จำนวน "
+                f"{len(cross_seed_targets)} เป้าหมาย"
+            )
+
+            all_cross_seed_matches = await scan_cross_seed_targets(
+                cross_seed_targets, CFG, SET, active_nodes,
+                stop_event, stealth_args, global_clean
+            )
+
+            print(
+                "\n🎯 [Cross-Seed Summary] "
+                f"ค้นหา {len(cross_seed_targets)} เป้าหมาย | "
+                f"พบผลลัพธ์รวม {len(all_cross_seed_matches)} รายการ"
+            )
+            await audit_cross_seed_execution_plan(
+                all_cross_seed_matches, active_nodes
+            )
+            _cs_exec_cfg = CFG.get("CROSS_SEED_EXECUTION", {})
+            if (
+                isinstance(_cs_exec_cfg, dict)
+                and _cs_exec_cfg.get("enable_tracker_add") is True
+            ):
+                run_opt_in_cross_seed_tracker_additions(
+                    all_cross_seed_matches, active_nodes
+                )
+            else:
+                print(
+                    "🔒 [Cross-Seed Execute] Tracker addition disabled; "
+                    "read-only audit only."
+                )
+
+            run_opt_in_new_hash_cross_seed(
+                all_cross_seed_matches, active_nodes
+            )
+
+        else:
+            print(
+                "⚠️ ไม่มี Cross-seed target "
+                "ให้ตรวจสอบ build_cross_seed_targets() และ mapping"
+            )
+
+
+
+async def run_browser_cycle(active_nodes, SET, global_clean, cycle_mode, consecutive_errors):
+    cycle_mode_completed = False
+
+    try:
+        await run_search_cycle(active_nodes, SET, global_clean, cycle_mode)
+        browser_closed = await close_cycle_browser()
+        release_free_memory()
+
+        if CFG.get("AUTO_UPLOAD", {}).get("enable") is True and not stop_event.is_set() and browser_closed:
+            from upload_runner import run_cycle as run_upload_cycle
+            await run_upload_cycle(sys.modules[__name__], active_nodes)
+            # run_cycle emits sanitized progress and a final summary.
+
+        cycle_mode_completed = True
+        consecutive_errors = 0
+
+    except Exception as e:
+        consecutive_errors += 1
+        print(
+            f"❌ [Error] การ Scrape ขัดข้อง "
+            f"({consecutive_errors} ครั้งติดต่อกัน): {e}"
+        )
+
+        if consecutive_errors >= 3:
+            err_msg = (
+                f"⚠️ <b>System Alert</b>\n"
+                f"พบข้อผิดพลาดใน Browser Loop ติดต่อกัน "
+                f"{consecutive_errors} ครั้ง\n"
+                f"<code>{e}</code>"
+            )
+            asyncio.create_task(send_notify(err_msg))
+
+    finally:
+        await close_cycle_browser()
+        release_free_memory()
+
+    # Switch only after a search branch actually started.
+    if cycle_mode_completed:
+        previous_cycle_mode = cycle_mode
+
+        cycle_mode = (
+            "normal"
+            if cycle_mode == "cross_seed"
+            else "cross_seed"
+        )
+
+        print(
+            f"🔁 [Cycle Scheduler] "
+            f"previous={previous_cycle_mode.upper()} | "
+            f"next={cycle_mode.upper()}"
+        )
+    else:
+        print(
+            f"↩️ [Cycle Scheduler] Search branch did not complete; "
+            f"keep={cycle_mode.upper()}"
+        )
+
+    return cycle_mode, consecutive_errors
+
+
 async def main():
     global CFG, browser_instance
     CFG = load_full_config()
@@ -13759,6 +14134,8 @@ async def main():
 
             if not active_nodes:
                 print("⚠️ [Warning] ไม่มี Node ไหนพร้อมใช้งานในรอบนี้ ข้ามไปรอรอบถัดไป")
+                await close_cycle_browser()
+                release_free_memory()
                 await asyncio.sleep(60)
                 continue
 
@@ -13768,341 +14145,9 @@ async def main():
             # =================================================================
             print("\n🌐 STARTING SITE SEARCH & SCRAPING...")
 
-            cycle_mode_completed = False
-
-            try:
-                stealth_args = SET.get("stealth_args", {})
-
-                # โหลด mapping
-                mapping_data = await load_mapping()
-
-                # สร้าง inventory จาก torrent ที่อยู่บน node ปัจจุบัน
-                live_hashes = set()
-                source_inventory = {}
-                inventory_nodes_ok = 0
-                inventory_nodes_failed = 0
-                inventory_nodes_expected = len(active_nodes)
-
-                for node_entry in active_nodes:
-                    if isinstance(node_entry, (tuple, list)):
-                        node_obj = node_entry[0] if node_entry else None
-                        node_cfg = (
-                            node_entry[1]
-                            if len(node_entry) > 1
-                            and isinstance(node_entry[1], dict)
-                            else {}
-                        )
-                    else:
-                        node_obj = node_entry
-                        node_cfg = {}
-
-                    node_name = getattr(
-                        node_obj, "name", "Unknown"
-                    )
-
-                    if node_obj is None:
-                        inventory_nodes_failed += 1
-                        print(
-                            "⚠️ [Cross-Seed Inventory] "
-                            "พบ Node entry ที่ไม่มี node object"
-                        )
-                        continue
-
-                    get_torrents = getattr(
-                        node_obj, "get_all_torrents_info", None
-                    )
-
-                    if not callable(get_torrents):
-                        inventory_nodes_failed += 1
-                        print(
-                            f"⚠️ [Cross-Seed Inventory] [{node_name}] "
-                            "ไม่มี get_all_torrents_info()"
-                        )
-                        continue
-
-                    try:
-                        client_torrents = get_torrents()
-
-                        if not isinstance(client_torrents, (list, tuple)):
-                            inventory_nodes_failed += 1
-                            print(
-                                f"⚠️ [Cross-Seed Inventory] [{node_name}] "
-                                "อ่าน inventory ไม่สำเร็จ "
-                                "(API failure / invalid response)"
-                            )
-                            continue
-
-                        # --------------------------------------------
-                        # Temporary per-node inventory.
-                        # Do not modify global inventory until the
-                        # entire node has been processed successfully.
-                        # --------------------------------------------
-                        node_live_hashes = set()
-                        node_source_inventory = {}
-                        node_hash_count = 0
-
-                        for client_torrent in client_torrents:
-                            if not isinstance(client_torrent, dict):
-                                raise TypeError(
-                                    "Invalid torrent entry type"
-                                )
-
-                            torrent_hash = str(
-                                client_torrent.get("hash") or ""
-                            ).strip().upper()
-
-                            if not re.fullmatch(
-                                r"(?:[0-9A-F]{40}|[0-9A-F]{64})",
-                                torrent_hash,
-                            ):
-                                raise ValueError(
-                                    "Torrent entry has invalid v1/v2 hash"
-                                )
-
-                            if torrent_hash in node_live_hashes:
-                                raise ValueError(
-                                    f"Duplicate hash in node inventory: {torrent_hash}"
-                                )
-
-                            node_live_hashes.add(torrent_hash)
-                            node_hash_count += 1
-
-                            # Mapping currently stores v1 SHA1 hashes only.
-                            # Keep v2 hashes in the live-presence set, but do
-                            # not treat them as v1 Cross-Seed source records.
-                            if len(torrent_hash) != 40:
-                                continue
-
-                            # Only fully completed torrents are valid
-                            # Cross-Seed sources.
-                            try:
-                                source_size = int(
-                                    client_torrent.get("size_bytes") or 0
-                                )
-                                amount_left = int(
-                                    client_torrent.get("amount_left", -1)
-                                )
-                                progress = float(
-                                    client_torrent.get("progress", 0.0)
-                                )
-                            except (
-                                TypeError,
-                                ValueError,
-                                OverflowError
-                            ):
-                                continue
-
-                            if (
-                                source_size > 0
-                                and amount_left == 0
-                                and progress >= 0.999999
-                                and str(
-                                    client_torrent.get("save_path") or ""
-                                ).strip()
-                            ):
-                                node_source_inventory.setdefault(
-                                    torrent_hash,
-                                    [],
-                                ).append({
-                                    "node": node_obj,
-                                    "n_cfg": node_cfg,
-                                    "torrent": client_torrent,
-                                    "node_name": str(node_name),
-                                })
-
-                        # --------------------------------------------
-                        # Atomic commit: reached only after all
-                        # torrent entries were processed successfully.
-                        # --------------------------------------------
-                        live_hashes.update(node_live_hashes)
-
-                        for torrent_hash, source_records in (
-                            node_source_inventory.items()
-                        ):
-                            committed_records = source_inventory.setdefault(
-                                torrent_hash,
-                                [],
-                            )
-                            if not isinstance(committed_records, list):
-                                raise TypeError(
-                                    "Global source inventory candidate list is invalid"
-                                )
-                            committed_records.extend(source_records)
-
-                        inventory_nodes_ok += 1
-
-                        print(
-                            f"🔎 [Cross-Seed Inventory] [{node_name}] "
-                            f"อ่านได้ {len(client_torrents)} torrents | "
-                            f"มี hash {node_hash_count} รายการ"
-                        )
-
-                    except Exception as inventory_error:
-                        inventory_nodes_failed += 1
-
-                        print(
-                            f"⚠️ [Cross-Seed Inventory] [{node_name}] "
-                            f"{type(inventory_error).__name__}: "
-                            f"{inventory_error} "
-                            "| discard temporary inventory"
-                        )
-
-                if (
-                    inventory_nodes_expected == 0
-                    or inventory_nodes_ok != inventory_nodes_expected
-                    or inventory_nodes_failed != 0
-                ):
-                    # Fail closed: ไม่ใช้ mapping เก่าเมื่ออ่าน inventory ไม่ได้เลย
-                    print(
-                        "❌ [Cross-Seed] อ่าน Inventory ไม่ครบทุก active node "
-                        "จึงยกเลิก Cross-Seed รอบนี้"
-                    )
-                    cross_seed_targets = []
-
-                else:
-                    print(
-                        f"🔎 [Cross-Seed Inventory] "
-                        f"รวม {len(live_hashes)} unique hashes "
-                        f"จาก {inventory_nodes_ok} node(s)"
-                    )
-
-                    # Build Cross-Seed targets only on Cross-Seed cycles.
-                    if cycle_mode == "cross_seed":
-                        cross_seed_targets = build_cross_seed_targets(
-                            mapping_data,
-                            max_targets=10,
-                            active_hashes=live_hashes,
-                            source_inventory=source_inventory,
-                        )
-                    else:
-                        cross_seed_targets = []
-                        print(
-                            "🔎 [Cycle Mode] Normal Search: "
-                            "skip Cross-Seed target construction."
-                        )
-
-                if CFG.get('AUTO_UPLOAD', {}).get('enable') is True:
-                    log_upload_event('cycle_wait', stage='search', mode=cycle_mode)
-
-                if cycle_mode == "normal":
-
-                    print(
-                        "\n🔎 [Cycle Mode] NORMAL SEARCH "
-                        "— configured sites and target_urls"
-                    )
-
-                    normal_result = await scrape_site_search_nodriver(
-                        CFG=CFG,
-                        SET=SET,
-                        active_nodes=active_nodes,
-                        stop_event=stop_event,
-                        stealth_args=stealth_args,
-                        global_clean=global_clean,
-                        cross_seed_target=None,
-                    )
-
-                    if normal_result is True:
-                        print(
-                            "✅ [Normal Search] "
-                            "Search routine finished."
-                        )
-                    else:
-                        print(
-                            "⚠️ [Normal Search] Unexpected result: "
-                            f"{type(normal_result).__name__}"
-                        )
-
-                else:
-
-                    print("\n🎯 [Cycle Mode] CROSS-SEED")
-
-                    if cross_seed_targets:
-                        print(
-                            f"\n🎯 เริ่ม Cross-seed จำนวน "
-                            f"{len(cross_seed_targets)} เป้าหมาย"
-                        )
-
-                        all_cross_seed_matches = await scan_cross_seed_targets(
-                            cross_seed_targets, CFG, SET, active_nodes,
-                            stop_event, stealth_args, global_clean
-                        )
-
-                        print(
-                            "\n🎯 [Cross-Seed Summary] "
-                            f"ค้นหา {len(cross_seed_targets)} เป้าหมาย | "
-                            f"พบผลลัพธ์รวม {len(all_cross_seed_matches)} รายการ"
-                        )
-                        await audit_cross_seed_execution_plan(
-                            all_cross_seed_matches, active_nodes
-                        )
-                        _cs_exec_cfg = CFG.get("CROSS_SEED_EXECUTION", {})
-                        if (
-                            isinstance(_cs_exec_cfg, dict)
-                            and _cs_exec_cfg.get("enable_tracker_add") is True
-                        ):
-                            run_opt_in_cross_seed_tracker_additions(
-                                all_cross_seed_matches, active_nodes
-                            )
-                        else:
-                            print(
-                                "🔒 [Cross-Seed Execute] Tracker addition disabled; "
-                                "read-only audit only."
-                            )
-
-                        run_opt_in_new_hash_cross_seed(
-                            all_cross_seed_matches, active_nodes
-                        )
-
-                    else:
-                        print(
-                            "⚠️ ไม่มี Cross-seed target "
-                            "ให้ตรวจสอบ build_cross_seed_targets() และ mapping"
-                        )
-
-                if CFG.get("AUTO_UPLOAD", {}).get("enable") is True and not stop_event.is_set():
-                    from upload_runner import run_cycle as run_upload_cycle
-                    upload_results = await run_upload_cycle(sys.modules[__name__], active_nodes)
-                    # run_cycle emits sanitized progress and a final summary.
-
-                cycle_mode_completed = True
-                consecutive_errors = 0
-
-            except Exception as e:
-                consecutive_errors += 1
-                print(
-                    f"❌ [Error] การ Scrape ขัดข้อง "
-                    f"({consecutive_errors} ครั้งติดต่อกัน): {e}"
-                )
-
-                if consecutive_errors >= 3:
-                    err_msg = (
-                        f"⚠️ <b>System Alert</b>\n"
-                        f"พบข้อผิดพลาดใน Browser Loop ติดต่อกัน "
-                        f"{consecutive_errors} ครั้ง\n"
-                        f"<code>{e}</code>"
-                    )
-                    asyncio.create_task(send_notify(err_msg))
-
-            # Switch only after a search branch actually started.
-            if cycle_mode_completed:
-                previous_cycle_mode = cycle_mode
-
-                cycle_mode = (
-                    "normal"
-                    if cycle_mode == "cross_seed"
-                    else "cross_seed"
-                )
-
-                print(
-                    f"🔁 [Cycle Scheduler] "
-                    f"previous={previous_cycle_mode.upper()} | "
-                    f"next={cycle_mode.upper()}"
-                )
-            else:
-                print(
-                    f"↩️ [Cycle Scheduler] Search branch did not complete; "
-                    f"keep={cycle_mode.upper()}"
-                )
+            cycle_mode, consecutive_errors = await run_browser_cycle(
+                active_nodes, SET, global_clean, cycle_mode, consecutive_errors
+            )
 
             #รันรายงานสถิติ (ยิง api ตรง)
             stats_report = format_site_stats_report([n[0] for n in active_nodes])
@@ -14128,6 +14173,8 @@ async def main():
 
         except Exception as global_err:
             print(f"🚨 [Global Critical Error] บอทหลุดนอกลูปหลัก: {global_err}")
+            await close_cycle_browser()
+            release_free_memory()
             await asyncio.sleep(30)
             
 
