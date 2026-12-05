@@ -54,6 +54,7 @@ from upload_client import QbitUploadClient, RtorrentUploadClient
 from deluge_client import DelugeNode, DelugeUploadClient
 from storage_telemetry import parse_size_gib, read_swizzin_storage_stats
 from node_config import load_config as load_node_config
+from browser_resources import release_stopped_profile
 import torrentdd_cross_seed
 import unlimitz_login
 import unlimitz_cross_seed
@@ -2523,10 +2524,6 @@ async def cleanup_profile():
     if not profile_path:
         return True
 
-    if not os.path.exists(profile_path):
-        _current_profile_path = None
-        return True
-
     # Also catches orphan Chrome processes left by an earlier Python process.
     if not _terminate_chrome_for_profile(profile_path):
         print(
@@ -2534,6 +2531,16 @@ async def cleanup_profile():
             f"{profile_path}"
         )
         return False
+
+    # Chrome is gone, but nodriver's global registry can retain its tabs and
+    # large CDP responses. Close connections and unregister this exact profile.
+    if not await release_stopped_profile(profile_path):
+        print("⚠️ [Memory] nodriver connection cleanup deferred; keep profile for retry")
+        return False
+
+    if not os.path.exists(profile_path):
+        _current_profile_path = None
+        return True
 
     await asyncio.sleep(0.5)
 
