@@ -2106,6 +2106,18 @@ def release_free_memory():
     return collected
 
 
+def browser_window_size():
+    """Keep a usable tracker layout with a smaller display surface."""
+    size = ((globals().get('CFG') or {}).get('SETTING') or {}).get(
+        'browser_window_size', [1280, 720]
+    )
+    if (not isinstance(size, (list, tuple)) or len(size) != 2
+            or any(type(value) is not int for value in size)
+            or not 1024 <= size[0] <= 3840 or not 600 <= size[1] <= 2160):
+        return (1280, 720)
+    return tuple(size)
+
+
 def build_browser_performance_args(enable_images=False):
     """Return Chrome flags tuned for this low-memory host.
 
@@ -2137,6 +2149,7 @@ def build_browser_performance_args(enable_images=False):
         "Translate",
     ))
     return [
+        '--window-size=' + ','.join(map(str, browser_window_size())),
         "--disable-dev-shm-usage",
         "--disable-breakpad",
         "--disable-component-update",
@@ -2212,7 +2225,7 @@ async def launch_any_browser(sitename="default", custom_args=None, *, enable_ima
         if xvfb_exists:
             print("🖥️ [System] เปิดใช้งาน Xvfb ตาม config (Xvfb_enable: true)")
             from pyvirtualdisplay import Display
-            _global_display = Display(visible=0, size=(1920, 1080))
+            _global_display = Display(visible=0, size=browser_window_size())
             _global_display.start()
             await asyncio.sleep(2)
             headless_mode = False  # มี Xvfb และเปิดใช้งาน -> ตั้งค่า headless=False

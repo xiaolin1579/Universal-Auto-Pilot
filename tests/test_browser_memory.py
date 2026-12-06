@@ -34,6 +34,7 @@ class FakeBrowser:
 class BrowserMemoryTests(unittest.TestCase):
     def test_default_args_are_tuned_for_low_memory_and_no_images(self):
         args = app.build_browser_performance_args()
+        self.assertIn('--window-size=1280,720', args)
         self.assertIn('--blink-settings=imagesEnabled=false', args)
         self.assertIn('--js-flags=--max-old-space-size=192', args)
         self.assertIn('--process-per-site', args)
@@ -62,6 +63,15 @@ class BrowserMemoryTests(unittest.TestCase):
 
     def test_cycle_cleanup_releases_free_memory_safely(self):
         self.assertIsInstance(app.release_free_memory(), int)
+
+    def test_display_size_is_configurable_and_invalid_values_use_safe_defaults(self):
+        for value in ([1920, 1080], [1024, 600]):
+            with patch.object(app, 'CFG', {'SETTING': {'browser_window_size': value}}):
+                self.assertEqual(app.browser_window_size(), tuple(value))
+                self.assertIn('--window-size=' + ','.join(map(str, value)), app.build_browser_performance_args())
+        for value in (None, True, [], [True, 720], [1280, '720'], [1, 1], [4000, 2200]):
+            with patch.object(app, 'CFG', {'SETTING': {'browser_window_size': value}}):
+                self.assertEqual(app.browser_window_size(), (1280, 720))
 
 
 class LazyOcrTests(unittest.TestCase):

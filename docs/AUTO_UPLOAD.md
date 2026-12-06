@@ -625,6 +625,14 @@ exception body ทั่วไป หรือ announce URL และกรอ�
 
 ### การใช้แรมของ Browser
 
+หน้าต่าง Chrome และจอ Xvfb ใช้ขนาดเริ่มต้น 1280×720 ปรับได้ด้วย
+`SETTING.browser_window_size: [1920, 1080]` (กว้าง 1024–3840, สูง 600–2160)
+ในรอบ Auto Upload/Cleaner ที่สลับหลายเว็บ ระบบใช้แท็บเดียวร่วมกันและนำหน้าเดิมไป
+`about:blank` เมื่อเปลี่ยนเว็บ เพื่อปล่อย DOM และฟอร์ม/nonce ของเว็บก่อนหน้า
+คุกกี้ยังอยู่ใน profile เดิม เมื่อกลับมาใช้งาน adapter จะอ่านหน้าที่ต้องการใหม่
+โดยไม่ล็อกอินซ้ำเพียงเพราะสลับแท็บ แต่ละรอบทำงานตามลำดับทีละเว็บ
+กลับไปใช้แท็บแยกต่อเว็บได้ด้วย `SETTING.browser_reuse_upload_tab: false`
+
 ค่าเริ่มต้นคือ V8 heap 192 MB ต่อ renderer และ renderer สูงสุด 2 ตัวต่อ browser
 ปรับได้ด้วย `SETTING.browser_js_heap_mb` และ `SETTING.browser_renderer_process_limit`
  browser ของ Auto Upload ปิด images อัตโนมัติเมื่อไม่มีไซต์ UNLIMITZ ที่เปิดใช้งาน

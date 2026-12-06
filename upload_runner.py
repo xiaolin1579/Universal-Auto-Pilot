@@ -49,9 +49,28 @@ class UploadSession:
         self.browser = None
         self.adapters = {}
         self._first_tab_used = False
+        self._shared_tab = None
+        self._active_site = None
+        settings = (getattr(app, 'CFG', {}) or {}).get('SETTING') or {}
+        self._reuse_tab = settings.get('browser_reuse_upload_tab', True) is True
+
+    async def _activate_site(self, site):
+        # Callers finish one site's operation before requesting another adapter.
+        # Keep cookies in the profile, but discard the previous site's DOM/form.
+        if self._reuse_tab and self._shared_tab is not None and self._active_site != site:
+            await asyncio.wait_for(self._shared_tab.get('about:blank'), timeout=10)
+            for adapter in self.adapters.values():
+                adapter.form = None
+        self._active_site = site
 
     async def adapter(self, site):
-        if site in self.adapters: return self.adapters[site]
+        if self.browser is None:
+            self.adapters.clear()
+            self._shared_tab = None
+            self._active_site = None
+        if site in self.adapters:
+            await self._activate_site(site)
+            return self.adapters[site]
         config = next((s for s in self.app.CFG.get('SITE', [])
                        if s.get('name', '').upper() == site and s.get('enable') is True), None)
         if config is None: raise UploadBlocked('Site is not enabled: ' + site)
@@ -63,13 +82,18 @@ class UploadSession:
                 enable_images=upload_browser_needs_images(self.app),
             )
             self._first_tab_used = False
-        if self._first_tab_used:
+        await self._activate_site(site)
+        if self._reuse_tab and self._shared_tab is not None:
+            tab = self._shared_tab
+        elif self._first_tab_used:
             tab = await self.browser.get('about:blank', new_tab=True)
         else:
             # nodriver starts with a chrome://newtab page; navigate it instead
             # of leaving it open and creating another blank tab.
             tab = await self.browser.get('about:blank')
             self._first_tab_used = True
+        if self._reuse_tab:
+            self._shared_tab = tab
         log_event('site_login', site=site)
         if not await self.app.ensure_site_logged_in(tab, config):
             raise RuntimeError('Site login failed: ' + site)
@@ -85,6 +109,8 @@ class UploadSession:
             if not self.app.kill_specific_browser():
                 return
             self.adapters.clear()
+            self._shared_tab = None
+            self._active_site = None
             self.browser = None
             self._first_tab_used = False
             if await self.app.cleanup_profile():
