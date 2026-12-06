@@ -860,8 +860,7 @@ def _merge_mapping_node_location(record, node_data):
     record["node_locations"] = locations
     return True
 
-@_mapping_transactional
-async def add_or_update_torrent(client_data, web_data=None, node_data=None):
+def _merge_torrent_mapping(data, client_data, web_data=None, node_data=None):
     """
     Mapping provenance rules:
 
@@ -875,7 +874,6 @@ async def add_or_update_torrent(client_data, web_data=None, node_data=None):
     Unknown source metadata is never promoted from observed_site.
     """
 
-    data = await load_mapping()
     torrents = data.get("torrents", [])
 
     if not isinstance(client_data, dict):
@@ -1223,6 +1221,34 @@ async def add_or_update_torrent(client_data, web_data=None, node_data=None):
     _merge_mapping_node_location(target_record, node_data)
 
     data["torrents"] = torrents
+    return True
+
+
+@_mapping_transactional
+async def add_or_update_torrent(client_data, web_data=None, node_data=None):
+    data = await load_mapping()
+    if not _merge_torrent_mapping(data, client_data, web_data, node_data):
+        return False
+    await save_mapping(data)
+    return True
+
+
+@_mapping_transactional
+async def add_or_update_torrents(updates):
+    """Commit a complete validated inventory in one read/modify/write transaction."""
+    if not isinstance(updates, (list, tuple)):
+        raise ValueError('Mapping batch must be a list of updates')
+    if not updates:
+        return True
+    data = await load_mapping()
+    for update in updates:
+        if stop_event.is_set():
+            return False
+        if (not isinstance(update, dict)
+                or not _merge_torrent_mapping(data, **update)):
+            raise ValueError('Invalid mapping update; batch was not saved')
+    if stop_event.is_set():
+        return False
     await save_mapping(data)
     return True
 
@@ -4510,6 +4536,28 @@ class QbitNode:
                 "no Mapping changes required"
             )
             return True
+
+        if mapper_func is None:
+            updates = [{
+                'client_data': {
+                    'client_type': 'qbittorrent', 'hash': row['hash'],
+                    'name': row.get('name'), 'size_bytes': row.get('size_bytes', 0),
+                    'state': row.get('state', 'unknown'), 'ratio': row.get('ratio', 0.0),
+                },
+                'web_data': {},
+                'node_data': {
+                    'seedbox_host': self.name, 'save_path': row.get('save_path', ''),
+                    'verification_method': 'live_qbittorrent_inventory',
+                },
+            } for row in all_qbt_torrents]
+            try:
+                result = await add_or_update_torrents(updates)
+            except Exception as exc:
+                print(f"⚠️ [{self.name}] Batch Mapping sync failed: {type(exc).__name__}")
+                return False
+            print(f"🔄 [{self.name}] Complete Mapping sync: "
+                  f"success={len(updates) if result else 0}, failed={0 if result else len(updates)} (batch)")
+            return result is True
 
         for qbt_torrent in all_qbt_torrents:
             client_data = {
@@ -9452,9 +9500,11 @@ class BrowserSessionWrapper:
                 add_headers
             )
             try:
-                await tab.get(url)
-                await tab.wait(timeout)
-                content = await tab.get_content()
+                from scan_reads import read_loaded_page
+                content = await read_loaded_page(
+                    tab, url, timeout=timeout, stopped=stop_event.is_set,
+                    is_challenge=lambda html: is_cloudflare(BeautifulSoup(html, 'html.parser')),
+                )
             finally:
                 tab.remove_handler(
                     uc.cdp.network.RequestWillBeSent,
@@ -11536,6 +11586,14 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                                 'User-Agent': stealth_args.get("user_agent", ""),
                                 'Referer': target_url
                             }
+                            # History filtering already excludes these IDs below;
+                            # do it before any detail-page/DeepScan request as well.
+                            if not cross_seed_mode:
+                                from scan_reads import known_row_id
+                                prior_id = known_row_id(row, base_url)
+                                if prior_id is not None and prior_id in seen_ids:
+                                    count_skip += 1
+                                    continue
                             data = await extract_torrent_data(row, base_url, dl_session, extract_headers)
                             if cross_seed_mode:
                                 is_dict = isinstance(data, dict)
