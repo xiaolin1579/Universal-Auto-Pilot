@@ -7768,6 +7768,53 @@ class ResponseWrapper:
         self.url = url
         self.headers = {} # ถ้าต้องใช้ headers ให้ดึงมาใส่ด้วย
 
+async def fetch_scan_torrent(dl_session, tab, details_url, download_url, *,
+                             headers=None, timeout=30, stopped=None):
+    """Read torrent bytes without treating an attachment as an HTML navigation.
+
+    BrowserSessionWrapper.get intentionally accepts only the requested complete
+    HTML document. Downloads can leave the current document unchanged, so use
+    the existing attachment/confirmation-page downloader directly for browsers.
+    """
+    stopped = stopped if stopped is not None else stop_event.is_set
+    if stopped():
+        return None
+
+    def valid(content):
+        return (isinstance(content, bytes) and content.startswith(b'd')
+                and extract_info_hash(content) is not None)
+
+    async def read():
+        if not isinstance(dl_session, BrowserSessionWrapper):
+            try:
+                # Leave time for recovery if the HTTP request stalls.
+                response = await safe_timeout(
+                    dl_session.get(download_url, headers=headers), timeout / 2,
+                )
+                content = getattr(response, 'content', None)
+                if stopped():
+                    return None
+                if valid(content):
+                    return content
+            except Exception as error:
+                print(f"⚠️ [Scan Download] HTTP: {type(error).__name__}; trying browser recovery")
+
+        if stopped() or tab is None:
+            return None
+        content = await download_torrent_smart(tab, details_url, download_url)
+        if not stopped() and valid(content):
+            return content
+        print("❌ [Scan Download] ไม่ได้รับไฟล์ torrent ที่ตรวจสอบ hash ได้")
+        return None
+
+    try:
+        return await safe_timeout(read(), timeout)
+    except Exception as error:
+        # Do not log authenticated URLs, headers or response bodies.
+        print(f"❌ [Scan Download] {type(error).__name__}")
+        return None
+
+
 async def download_torrent_smart(tab, details_url, download_url):
     if any((urlsplit(str(url or '')).hostname or '').casefold() in unlimitz_cross_seed.HOSTS
            for url in (details_url, download_url)):
@@ -9519,7 +9566,7 @@ class BrowserSessionWrapper:
             )
 
         except Exception as e:
-            print(f"❌ Error: {e}")
+            print(f"❌ [Browser HTML Read] {type(e).__name__}")
             return None
 
 async def safe_timeout(coro, timeout_sec):
@@ -11861,7 +11908,6 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                             # -------------------------------------------------
                             # 5. SMART DOWNLOAD & NODE ALLOCATION LOGIC
                             # -------------------------------------------------
-                            current_url = "unknown"
                             local_headers = {
                                 'User-Agent': stealth_args.get("user_agent", ""),
                                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
@@ -11871,45 +11917,17 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                             }
 
                             print(f"🚀 เริ่มดาวน์โหลดไฟล์: {t_id}")
-                            r_dl = None
-                            try:
-                                r_dl = await safe_timeout(dl_session.get(download_url, headers=local_headers), 30)
-                            except asyncio.TimeoutError:
-                                print("หมดเวลาดาวน์โหลด!")
-
-                            if not r_dl:
-                                raise Exception("ไม่สามารถดึงข้อมูลจาก BrowserSessionWrapper ได้")
-
-                            current_url = getattr(getattr(dl_session, 'browser', None), 'main_tab', site_page).url if hasattr(getattr(dl_session, 'browser', None), 'main_tab') else "unknown"
-                            raw_data_bytes = getattr(r_dl, 'content', b'')
-                            raw_data_text = getattr(r_dl, 'text', '')
-                            is_torrent = raw_data_bytes.startswith(b'd8:')
-
-                            t_hash = None
-                            download_ready = False
-
-                            if is_torrent:
-                                t_hash = extract_info_hash(raw_data_bytes)
-                                if t_hash:
-                                    download_ready = True
-                                    print(f"✅ พบไฟล์ทอร์เรนต์ Hash: {t_hash}")
-                            else:
-                                print(f"🔄 พบปัญหาการดาวน์โหลด (URL: {current_url}), กำลังเข้าสู่โหมดกู้คืนการคลิกผ่าน Browser...")
-                                tab_target = site_page if site_page else (dl_session.browser.main_tab if hasattr(dl_session, 'browser') else None)
-                                raw_content = await download_torrent_smart(
-                                    tab_target, 
-                                    details_url, 
-                                    download_url
-                                )
-
-                                if raw_content and raw_content.startswith(b'd8:'):
-                                    raw_data_bytes = raw_content
-                                    t_hash = extract_info_hash(raw_data_bytes)
-                                    if t_hash:
-                                        download_ready = True
-                                        print(f"✅ กู้คืนการดาวน์โหลดสำเร็จ! Hash: {t_hash}")
-                                else:
-                                    print("❌ ไม่สามารถดาวน์โหลดไฟล์ได้แม้จะลองคลิกผ่าน Browser แล้ว")
+                            tab_target = site_page if site_page is not None else getattr(
+                                getattr(dl_session, 'browser', None), 'main_tab', None,
+                            )
+                            raw_data_bytes = await fetch_scan_torrent(
+                                dl_session, tab_target, details_url, download_url,
+                                headers=local_headers, stopped=stop_event.is_set,
+                            )
+                            t_hash = extract_info_hash(raw_data_bytes) if raw_data_bytes else None
+                            download_ready = bool(t_hash)
+                            if download_ready:
+                                print(f"✅ พบไฟล์ทอร์เรนต์ Hash: {t_hash}")
 
                             # ---------------------------------------------------------
                             # ---------------------------------------------------------
