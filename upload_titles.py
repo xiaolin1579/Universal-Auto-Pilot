@@ -6,7 +6,7 @@ class TitleError(ValueError):
     pass
 
 
-LIMITS = {'DEDBIT': 80, 'TORRENTDD': 200}
+LIMITS = {'DEDBIT': 80, 'BITSUSE': 80, 'TORRENTDD': 200}
 YEAR = re.compile(r'(?<!\d)((?:19|20)\d{2})(?!\d)')
 EPISODE = re.compile(r'\bS\d{1,2}(?:E\d{1,3}(?:[-+]E?\d{1,3})*|[-+]S?\d{1,2})?\b', re.I)
 TECH = re.compile(r'\b(?:\d{3,4}p|[248]K|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BDRip|REMUX|DVD(?:Rip)?|[Hx][ .-]?26[45]|HEVC|AVC|HDR10\+?|HDR|DV|\d{2,3}(?:\.\d+)?fps)\b', re.I)
