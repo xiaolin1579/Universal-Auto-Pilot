@@ -333,11 +333,13 @@ def source_query(url):
 
 
 class BrowserSite:
-    def __init__(self, site, tab, enabled_paths=None):
+    def __init__(self, site, tab, enabled_paths=None, cfg=None, tab_factory=None):
         self.site, self.tab = site, tab
         self.origin = SITES[site][0]
         self.form = None
         self.enabled_paths = enabled_paths
+        self.cfg = cfg or {}
+        self._tab_factory = tab_factory
 
     async def open(self, url):
         trusted_url(self.site, url)
@@ -589,6 +591,25 @@ class BrowserSite:
                   'descr': job['metadata']['description'], 'picture': job['metadata'].get('picture', ''),
                   'description': rule.get('short_description', ''), **rule.get('fields', {})}
         values['descr'] = upload_description(values['descr'])
+        # Rehost imgbb.ws image links to Postimages (API first, nodriver fallback).
+        try:
+            from image_rehost import rehost_imgbb_urls
+            postimages = (self.cfg.get('POSTIMAGES') or {}) if isinstance(self.cfg, dict) else {}
+            enabled = postimages.get('enabled', True) is True
+            api_key = postimages.get('api_key') or None
+            if isinstance(api_key, str):
+                api_key = api_key.strip() or None
+            api_url = postimages.get('api_url') or None
+            if isinstance(api_url, str):
+                api_url = api_url.strip() or None
+            if enabled and (api_key or self._tab_factory is not None):
+                values['descr'] = await rehost_imgbb_urls(values['descr'], api_key=api_key, api_url=api_url, tab_factory=self._tab_factory)
+                pic = values.get('picture') or ''
+                if isinstance(pic, str) and pic.strip():
+                    values['picture'] = (await rehost_imgbb_urls(pic, api_key=api_key, api_url=api_url, tab_factory=self._tab_factory)).strip()
+        except Exception as exc:
+            from upload_logging import log_event
+            log_event('image_rehost_error', job, error_type=type(exc).__name__)
         values.update({a: True for a in self.form['acknowledgements']})
         expr = '''(() => {
           const f = document.getElementById('frmupload'), values = VALUES;

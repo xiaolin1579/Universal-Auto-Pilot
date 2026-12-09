@@ -97,8 +97,13 @@ class UploadSession:
         log_event('site_login', site=site)
         if not await self.app.ensure_site_logged_in(tab, config):
             raise RuntimeError('Site login failed: ' + site)
+        async def tab_factory():
+            if self.browser is None:
+                raise RuntimeError('Browser is not available')
+            return await self.browser.get('about:blank', new_tab=True)
         adapter = BrowserSite(site, tab, enabled_paths={urlsplit(z.get('url', '')).path
-                    for z in config.get('target_urls', []) if isinstance(z, dict) and z.get('enable', True)})
+                    for z in config.get('target_urls', []) if isinstance(z, dict) and z.get('enable', True)},
+                    cfg=self.app.CFG, tab_factory=tab_factory)
         log_event('site_ready', site=site)
         self.adapters[site] = adapter
         return adapter
