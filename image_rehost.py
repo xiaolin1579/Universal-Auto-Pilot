@@ -17,8 +17,9 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from html import unescape
 from typing import Awaitable, Callable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -61,6 +62,52 @@ def extract_imgbb_urls(text: str) -> list[str]:
             seen.add(url)
             out.append(url)
     return out
+
+
+def resolve_image_page_url(url: str, timeout: int = 20) -> str | None:
+    """Direct image URL for an image-host page link; None when it cannot be resolved.
+
+    Image hosts publish a page link (e.g. https://imgbb.ws/abc) next to the file
+    itself. A page link is not embeddable, so read the page's declared image.
+    """
+    try:
+        parts = urlsplit(url)
+    except Exception:
+        return None
+    if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
+        return None
+    if IMG_EXT_RE.search(parts.path):
+        return url
+    host = (parts.hostname or '').lower()
+    # Only known image hosts may be fetched: screenshot rows are other users'
+    # content and must not steer this client at arbitrary internal addresses.
+    if host not in IMGBB_HOSTS and not host.endswith('.imgbb.ws') and not host.endswith('.ibb.co'):
+        return None
+    try:
+        response = requests.get(url, timeout=timeout, headers={'User-Agent': 'Mozilla/5.0'})
+        response.raise_for_status()
+        page = response.text or ''
+    except Exception:
+        return None
+    candidates = []
+    for tag in re.findall(r'<meta\b[^>]*>', page, re.I):
+        if 'og:image' not in tag.lower():
+            continue
+        match = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.I)
+        if match:
+            candidates.append(match.group(1))
+    match = re.search(r'<img\b[^>]*\bsrc\s*=\s*["\']([^"\']+)["\']', page, re.I)
+    if match:
+        candidates.append(match.group(1))
+    for candidate in candidates:
+        resolved = urljoin(url, unescape(candidate).strip())
+        try:
+            parts = urlsplit(resolved)
+        except Exception:
+            continue
+        if parts.scheme in ('http', 'https') and parts.hostname and IMG_EXT_RE.search(parts.path):
+            return resolved
+    return None
 
 
 def _api_upload_url(image_url: str, api_key: str, api_url: str | None = None) -> str:

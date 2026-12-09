@@ -136,7 +136,8 @@ def bbcode(element):
     return text + ('\n' if element.name in ('div', 'p', 'tr', 'li') else '')
 
 
-def bearbit_metadata(html, details_url):
+async def bearbit_metadata(html, details_url):
+    from image_rehost import resolve_image_page_url
     identity = listing_identity('BEARBIT', details_url)
     soup = BeautifulSoup(html, 'html.parser'); authenticated(soup)
     rows = {}
@@ -154,6 +155,25 @@ def bearbit_metadata(html, details_url):
     picture = public_url(picture_tag.get('src', '')) if picture_tag else ''
     if not description:
         raise UploadBlocked('BearBit description is empty')
+    # Screenshots live in their own details row. Publish them too, otherwise a
+    # source whose description has no image yields an image-less listing.
+    shot_row = rows.get('screenshot')
+    if shot_row is not None:
+        # bbcode() escapes brackets, so match URLs as plain substrings.
+        taken = description.lower()
+        for anchor in shot_row.find_all('a', href=True):
+            link = public_url(anchor['href'].strip())
+            if not link:
+                continue
+            # Image hosts publish a page link next to the file; embed the file itself.
+            resolved = await asyncio.to_thread(resolve_image_page_url, link)
+            resolved = public_url(resolved) if resolved else None
+            if not resolved or resolved.lower() in taken:
+                continue
+            taken += '\n' + resolved.lower()
+            description = (description + '\n' if description.strip() else '') + f'[img]{resolved}[/img]'
+            if not picture:
+                picture = resolved
     return {'site': 'BEARBIT', **identity, 'title': clean_title,
             'category': category.get_text(' ', strip=True),
             'description': description,
@@ -438,7 +458,7 @@ class BrowserSite:
         html, current = await self.open(url)
         listing = listing_identity('BEARBIT', current)
         if listing != listing_identity('BEARBIT', url): raise UploadBlocked('Source listing redirected')
-        metadata = bearbit_metadata(html, current)
+        metadata = await bearbit_metadata(html, current)
         content = await self.download_listing(current)
         if _extract_torrent_info_hash(content) != source_hash:
             raise UploadBlocked('BearBit listing hash differs from the completed client torrent')
