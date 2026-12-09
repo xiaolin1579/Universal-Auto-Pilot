@@ -1,4 +1,4 @@
-"""Best-effort rehost of imgbb.ws image links for auto-upload descriptions.
+"""Best-effort rehost of imgbb.ws / i.ibb.co image links for auto-upload descriptions.
 
 Primary: Postimages official API when an API key is configured.
 Fallback: Postimages web "upload by URL" page via nodriver when API is missing,
@@ -22,7 +22,8 @@ from urllib.parse import urlsplit
 
 import requests
 
-IMGBB_HOSTS = {'imgbb.ws', 'www.imgbb.ws', 'i.imgbb.ws', 's1.imgbb.ws', 's2.imgbb.ws', 's3.imgbb.ws'}
+IMGBB_HOSTS = {'imgbb.ws', 'www.imgbb.ws', 'i.imgbb.ws', 's1.imgbb.ws', 's2.imgbb.ws', 's3.imgbb.ws',
+               'i.ibb.co', 'ibb.co', 'www.ibb.co'}
 IMG_URL_RE = re.compile(r"https?://[^\s\"'<>\[\]]+", re.I)
 IMG_EXT_RE = re.compile(r"\.(?:jpe?g|png|gif|bmp|webp|avif)(?:\?|#|$)", re.I)
 UPLOAD_BY_URL = 'https://postimages.org/web'
@@ -43,7 +44,7 @@ def _is_imgbb_image_url(url: str) -> bool:
     except Exception:
         return False
     host = (parts.hostname or '').lower()
-    if host not in IMGBB_HOSTS and not host.endswith('.imgbb.ws'):
+    if host not in IMGBB_HOSTS and not host.endswith('.imgbb.ws') and not host.endswith('.ibb.co'):
         return False
     # Only direct image URLs. Page links (e.g. https://imgbb.ws/abc) are not uploadable.
     return bool(IMG_EXT_RE.search(parts.path))
