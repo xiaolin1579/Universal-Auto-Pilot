@@ -8019,9 +8019,12 @@ def _obligation_page_valid(kind, content, url=None, base_url=None):
     if not authenticated:
         return False
     if kind == "hr":
-        if soup.select_one('td.empty, div.vipbox'):
+        try:
+            from cleaner_obligations import parse_obligation_page
+            parse_obligation_page('BEARBIT', 'hr', content, url)
             return True
-        return bool(soup.select_one('table.t a[href*="details.php?id="]'))
+        except Exception:
+            return False
     lists = soup.select('ul.bbx-qlist')
     return bool(lists) and all(not ul.select('li') or ul.select_one('a[href*="details.php?id="]') for ul in lists)
 
@@ -8069,17 +8072,35 @@ async def sync_hr_with_web(site_key, page, base_url, ctx):
         await _record_obligation_failure(site_key, "hr")
         return
         
+    from cleaner_obligations import parse_obligation_page
+    snapshot = parse_obligation_page(site_key, 'hr', content, current_url)
+    if snapshot.exempt is not None:
+        # VIP pages list only a sample of exempt downloads. Never run the
+        # absence-based legacy cleanup or download paused pre-VIP tasks here.
+        await _store_call('record_required_snapshot', site_key, 'hr',
+                          snapshot.required, 900, snapshot.exempt)
+        complete = await _store_call('finalize_required_snapshot', site_key, 'hr')
+        NodeCleaner.clear_cache()
+        print(f"🛡️ [{site_key}] VIP H&R: required={len(snapshot.required)} "
+              f"exempt_visible={len(snapshot.exempt)} hash_proof={complete}; unlisted protection retained")
+        if BeautifulSoup(content, 'lxml').select_one('div.vipbox'):
+            await send_notify(f"🛡️ <b>H&amp;R VIP: {site_key}</b>\n"
+                              f"ภาระก่อน VIP: {len(snapshot.required)}\n"
+                              f"ยกเว้นที่ยืนยันในหน้านี้: {len(snapshot.exempt)}\n"
+                              "คงการป้องกันของรายการที่ไม่แสดงในหน้า")
+            return
+
     soup = BeautifulSoup(content, 'lxml')
     db = await async_load_db(site_key)
     db.scope = "hr"
 
-    is_empty = soup.find('td', class_='empty') is not None
-    is_vip = soup.find('div', class_='vipbox') is not None
+    is_empty = (not snapshot.required if snapshot.exempt is not None
+                else soup.find('td', class_='empty') is not None)
     
     stats = {"total": 0, "scanned": 0, "warning": 0, "completed": 0}
     current_ids_on_web = []
 
-    if not is_empty and not is_vip:
+    if not is_empty:
         rows = soup.select('table.t tr')
         for row in rows:
             if row.find('th') or row.find('td', class_='empty'): continue
@@ -8089,6 +8110,8 @@ async def sync_hr_with_web(site_key, page, base_url, ctx):
             if not valid_link: continue
             
             torrent_id = re.search(r'id=(\d+)', valid_link['href']).group(1)
+            if snapshot.exempt is not None and torrent_id not in snapshot.required:
+                continue
             current_ids_on_web.append(torrent_id)
             stats["total"] += 1
             
@@ -8224,12 +8247,16 @@ async def sync_hr_with_web(site_key, page, base_url, ctx):
 
             await async_save_db(site_key, db)
     else:
-        print(f"✨ [{site_key}] ข้าม H&R เนื่องจากสถานะปกติหรือ VIP")
+        print(f"✨ [{site_key}] ไม่มีรายการ H&R ค้างในหน้าที่ตรวจสอบแล้ว")
 
     # เรียกใช้ฟังก์ชันแยก cleanup ของ H&R ที่เราคุยกัน
-    completed_count = await perform_hr_cleanup(site_key, db, current_ids_on_web)
+    completed_count = (await perform_hr_cleanup(site_key, db, current_ids_on_web)
+                       if snapshot.exempt is None else 0)
     await async_save_db(site_key, db)
-    await _record_obligation_observation(site_key, "hr", current_ids_on_web)
+    if snapshot.exempt is None:
+        await _record_obligation_observation(site_key, "hr", current_ids_on_web)
+    else:
+        await _store_call('finalize_required_snapshot', site_key, 'hr')
     stats["completed"] = completed_count
 
     # ส่ง Notify
@@ -8429,14 +8456,14 @@ def extract_hr_status(row):
     row_text = row.get_text().lower()
     
     # 1. เช็คสถานะ Danger (ติดแดง / ผิดเงื่อนไข H&R / โค้ดสีแดง #c1352b)
-    if ('color:#c1352b' in row_html or 
+    if (row.select_one('.bd.hit') is not None or 'color:#c1352b' in row_html or
         'color: #c1352b' in row_html or 
         'danger' in row_html or 
         'class=\'bd hit\'' in row_html): # ครอบคลุมคำว่า 'เตือน' หรือ 'ผิดเงื่อนไข H&R' จากตัวอย่างล่าสุด
         return 'danger'
     
     # 2. เช็คสถานะ Warning (เตือน / สีเหลือง / คลาส warn หรือ pause)
-    if ('warning' in row_html or 
+    if (row.select_one('.bd.warn, .bd.pause') is not None or 'warning' in row_html or
         'yellow' in row_html or 
         'pause' in row_html or
         'class=\'bd pause\'' in row_html or

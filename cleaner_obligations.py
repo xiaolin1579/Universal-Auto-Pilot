@@ -5,6 +5,7 @@ retain protection. This collector never downloads payloads or changes tasks.
 """
 import asyncio
 import os
+from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit, parse_qs
 
 from bs4 import BeautifulSoup
@@ -17,7 +18,46 @@ from upload_sites import authenticated, listing_identity, trusted_url, SITES
 PATHS = {'hr': '/myhr.php', 'quest_seed': '/mybonus.php'}
 
 
-def parse_snapshot(site, kind, html, current):
+@dataclass(frozen=True)
+class ObligationPage:
+    required: frozenset
+    pages: frozenset
+    exempt: frozenset | None = None
+
+
+def _hr_tables(soup):
+    tables = soup.select('table.t')
+    headings = soup.select('#myhr .lhead')
+    scoped = soup.select_one('div.vipbox') is not None or any(
+        'ระหว่าง' in h.get_text() and 'VIP' in h.get_text() for h in headings)
+    if not scoped:
+        return [(table, False) for table in tables], None
+    root = soup.select_one('#myhr')
+    if root is None:
+        raise UploadBlocked('VIP H&R sections are unverified')
+    sections = {}
+    for table in root.select('table.t'):
+        heading = table.find_previous('div', class_='lhead')
+        text = heading.get_text(' ', strip=True) if heading else ''
+        if 'ก่อน' in text and 'VIP' in text and 'seed' in text:
+            exempt = False
+        elif 'ระหว่าง' in text and 'VIP' in text and 'ยกเว้น' in text:
+            exempt = True
+        else:
+            raise UploadBlocked('VIP H&R table identity is unverified')
+        if exempt in sections:
+            raise UploadBlocked('VIP H&R table identity is ambiguous')
+        if not exempt and 'และอีก' in table.get_text(' ', strip=True):
+            raise UploadBlocked('Pre-VIP obligations are truncated')
+        if not table.select_one('a[href*="details.php"], td.empty'):
+            raise UploadBlocked('VIP H&R table has no verified rows or empty marker')
+        sections[exempt] = table
+    if set(sections) != {False, True}:
+        raise UploadBlocked('VIP H&R sections are incomplete')
+    return [(table, exempt) for exempt, table in sections.items()], set()
+
+
+def parse_obligation_page(site, kind, html, current):
     if site != 'BEARBIT' or kind not in PATHS:
         raise UploadBlocked('No verified obligation page adapter for this site')
     trusted_url(site, current)
@@ -27,11 +67,11 @@ def parse_snapshot(site, kind, html, current):
     authenticated(soup, site, current)
     if any(text in soup.get_text(' ', strip=True) for text in ('ระบบกำลัง อัพเดทข้อมูล', 'กรุณารอสักครู่')):
         raise UploadBlocked('Obligation page is not ready')
-    ids = set()
+    ids = set(); exempt_ids = None
     if kind == 'hr':
-        containers = soup.select('table.t')
-        empty = soup.select_one('td.empty, div.vipbox') is not None
-        rows = [row for table in containers for row in table.select('tr')
+        containers, exempt_ids = _hr_tables(soup)
+        empty = soup.select_one('td.empty') is not None
+        rows = [(row, exempt) for table, exempt in containers for row in table.select('tr')
                 if not row.find('th') and not row.select_one('td.empty')]
         if not containers and not empty:
             raise UploadBlocked('H&R page structure is unverified')
@@ -39,9 +79,9 @@ def parse_snapshot(site, kind, html, current):
         containers = soup.select('ul.bbx-qlist')
         if not containers:
             raise UploadBlocked('Seed Quest page structure is unverified')
-        rows = [row for container in containers for row in container.select('li')]
+        rows = [(row, False) for container in containers for row in container.select('li')]
         empty = not rows
-    for row in rows:
+    for row, exempt in rows:
         links = [a for a in row.select('a[href]') if urlsplit(urljoin(current, a['href'])).path == '/details.php']
         if not links:
             if kind == 'quest_seed':
@@ -50,10 +90,17 @@ def parse_snapshot(site, kind, html, current):
         row_ids = {listing_identity(site, urljoin(current, a['href']))['torrent_id'] for a in links}
         if len(row_ids) != 1:
             raise UploadBlocked('Obligation listing identity is ambiguous')
+        if exempt:
+            if not any(span.get_text(' ', strip=True) == 'ยกเว้น' for span in row.select('span')):
+                raise UploadBlocked('VIP exemption row is unverified')
+            exempt_ids.update(row_ids)
+            continue
         chip = row.select_one('span.bbx-chip') if kind == 'quest_seed' else None
         if not (chip and 'ครบแล้ว' in chip.get_text(' ', strip=True)):
             ids.update(row_ids)
-    if kind == 'hr' and not ids and not empty:
+    if exempt_ids is not None and ids & exempt_ids:
+        raise UploadBlocked('Conflicting VIP exemption identity')
+    if kind == 'hr' and not ids and not empty and exempt_ids is None:
         raise UploadBlocked('H&R page has no verified rows or empty marker')
     pages = set()
     for a in soup.select('a[href]'):
@@ -65,7 +112,13 @@ def parse_snapshot(site, kind, html, current):
             if not set(query) <= {'page', 'p', 'offset'} or any(len(v) != 1 or not v[0].isdigit() for v in query.values()):
                 raise UploadBlocked('Obligation pagination is unverified')
             pages.add(url)
-    return ids, pages
+    return ObligationPage(frozenset(ids), frozenset(pages),
+                          None if exempt_ids is None else frozenset(exempt_ids))
+
+
+def parse_snapshot(site, kind, html, current):
+    page = parse_obligation_page(site, kind, html, current)
+    return set(page.required), set(page.pages)
 
 
 async def sync_site(app, adapter, max_pages=20, max_resolve=30):
@@ -80,7 +133,7 @@ async def sync_site(app, adapter, max_pages=20, max_resolve=30):
         try:
             if site != 'BEARBIT':
                 raise UploadBlocked('No verified obligation page adapter for this site')
-            pending = [adapter.origin + path]; visited = set(); required = set()
+            pending = [adapter.origin + path]; visited = set(); required = set(); exempt = None
             while pending:
                 if stopping(): raise UploadBlocked('Obligation read interrupted by shutdown')
                 if len(visited) >= max_pages:
@@ -88,10 +141,18 @@ async def sync_site(app, adapter, max_pages=20, max_resolve=30):
                 url = pending.pop(0)
                 if url in visited: continue
                 html, current = await adapter.open(url)
-                ids, more = parse_snapshot(site, kind, html, current)
-                visited.add(url); required.update(ids)
-                pending.extend(sorted(more - visited - set(pending)))
-            await app._store_call('record_required_snapshot', site, kind, required)
+                page = parse_obligation_page(site, kind, html, current)
+                if visited and (exempt is None) != (page.exempt is None):
+                    raise UploadBlocked('Obligation page scope changed during pagination')
+                if page.exempt is not None:
+                    if exempt is None: exempt = set()
+                    exempt.update(page.exempt)
+                visited.add(url); required.update(page.required)
+                pending.extend(sorted(page.pages - visited - set(pending)))
+            if exempt is None:
+                await app._store_call('record_required_snapshot', site, kind, required)
+            else:
+                await app._store_call('record_required_snapshot', site, kind, required, 900, exempt)
             data = await asyncio.to_thread(app._mapping_store().read)
             unresolved = [tid for tid in sorted(required)
                           if not data['site_records'][site + ':' + tid].get('infohash')]
@@ -102,6 +163,8 @@ async def sync_site(app, adapter, max_pages=20, max_resolve=30):
             complete = await app._store_call('finalize_required_snapshot', site, kind)
             result[kind] = {'status': 'ok' if complete else 'unresolved_hashes',
                             'required': len(required), 'pages': len(visited)}
+            if exempt is not None:
+                result[kind].update(exempt=len(exempt), scope='explicit_listings')
         except Exception as exc:
             await app._store_call('record_failure', site, kind)
             result[kind] = {'status': 'failed', 'error_type': type(exc).__name__}

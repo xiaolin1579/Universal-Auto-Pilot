@@ -131,12 +131,18 @@ class MappingStore:
             if not isinstance(kinds, dict) or any(not isinstance(v, dict) for v in kinds.values()):
                 raise ValueError('Invalid site synchronization evidence')
             for proof in kinds.values():
-                if proof.get('verification_method') == 'authenticated_complete_site_page_hashes':
+                if proof.get('verification_method') in ('authenticated_complete_site_page_hashes',
+                                                        'authenticated_scoped_site_page_hashes'):
                     hashes, ids = proof.get('required_hashes'), proof.get('required_ids')
                     if (not isinstance(hashes, list) or any(not isinstance(h, str) or infohash(h) != h for h in hashes)
                             or not isinstance(ids, list) or any(not isinstance(tid, str) or not tid.isdigit() for tid in ids)
                             or len(set(ids)) != len(ids) or len(set(hashes)) != len(hashes)):
                         raise ValueError('Invalid complete obligation hash evidence')
+                    if proof['verification_method'] == 'authenticated_scoped_site_page_hashes':
+                        scope = proof.get('scope_ids')
+                        if (not isinstance(scope, list) or any(not isinstance(t, str) or not t.isdigit() for t in scope)
+                                or len(set(scope)) != len(scope) or not set(ids) <= set(scope)):
+                            raise ValueError('Invalid scoped obligation evidence')
         MappingStore._validate_uploads(data)
         data['schema_version'] = SCHEMA_VERSION
         return data
@@ -411,27 +417,43 @@ class MappingStore:
             return result
         return self.update(apply)
 
-    def record_required_snapshot(self, site, kind, required_ids, ttl_seconds=900):
-        """Persist a complete read-only obligation page without maintenance actions."""
+    def record_required_snapshot(self, site, kind, required_ids, ttl_seconds=900, clear_ids=None):
+        """Persist a full snapshot, or clear only explicit listings on a scoped page."""
         if kind not in KINDS or ttl_seconds <= 0:
             raise ValueError('Invalid obligation snapshot')
         site = str(site).upper(); ids = {str(tid) for tid in required_ids}
+        clear = None if clear_ids is None else {str(tid) for tid in clear_ids}
         if any(not tid.isdigit() for tid in ids):
             raise ValueError('Invalid required listing identity')
+        if clear is not None and (site != 'BEARBIT' or kind != 'hr' or ids & clear
+                                  or any(not tid.isdigit() for tid in clear)):
+            raise ValueError('Invalid scoped H&R observation')
         now = utcnow()
         def apply(data):
             proof = {'checked_at': stamp(now), 'expires_at': stamp(now + timedelta(seconds=ttl_seconds)),
                      'verification_method': 'authenticated_complete_site_page', 'status': 'ok'}
+            if clear is not None:
+                proof.update(verification_method='authenticated_scoped_site_page', scope_ids=sorted(ids | clear))
             data['site_sync'].setdefault(site, {})[kind] = proof
-            for tid in ids:
+            for tid in ids | (clear or set()):
                 data['site_records'].setdefault(site + ':' + tid,
                     {'site': site, 'torrent_id': tid, 'infohash': None, 'legacy_state': {}, 'obligations': {}})
             field = 'hr' if kind == 'hr' else 'seed_quest'
             for record in data['site_records'].values():
                 if record['site'] != site: continue
+                if clear is not None and record['torrent_id'] not in ids | clear: continue
                 required = record['torrent_id'] in ids
+                was_required = record['obligations'].get(kind, {}).get('status') == 'required'
                 record['obligations'][kind] = {**proof, 'status': 'required' if required else 'clear'}
                 record['legacy_state'][field] = required
+                if clear is not None and not required:
+                    record['obligations'][kind]['reason'] = 'vip_exempt'
+                    record['legacy_state']['hr_status'] = 'vip_exempt'
+                    # Do not let a later legacy/Quest save mistake an old
+                    # H&R-only PROTECTED marker for a new manual hold.
+                    if (was_required and not record['legacy_state'].get('seed_quest')
+                            and record['legacy_state'].get('status') in ('PROTECTED', 'ERROR')):
+                        record['legacy_state']['status'] = 'COMPLETED'
             data['site_sync'][site][kind]['required_ids'] = sorted(ids)
             return {'site': site, 'kind': kind, 'required': len(ids)}
         return self.update(apply)
@@ -461,7 +483,8 @@ class MappingStore:
             hashes = [infohash(data['site_records'].get(site + ':' + tid, {}).get('infohash')) for tid in ids]
             if any(h is None for h in hashes): return False
             proof['required_hashes'] = sorted(set(hashes))
-            proof['verification_method'] = 'authenticated_complete_site_page_hashes'
+            proof['verification_method'] = ('authenticated_scoped_site_page_hashes' if 'scope_ids' in proof
+                                            else 'authenticated_complete_site_page_hashes')
             return True
         return self.update(apply)
 
@@ -616,6 +639,19 @@ class MappingStore:
                 # A complete authenticated page with every required listing's
                 # hash verified proves absence without guessing a listing ID.
                 hashes = sync.get('required_hashes')
+                if sync.get('verification_method') in ('authenticated_scoped_site_page',
+                                                       'authenticated_scoped_site_page_hashes'):
+                    if (sync['verification_method'] != 'authenticated_scoped_site_page_hashes'
+                            or not isinstance(hashes, list) or any(infohash(h) != h for h in hashes)):
+                        return 'UNKNOWN'
+                    if target in hashes: return 'PROTECTED'
+                    scope = sync.get('scope_ids', [])
+                    if not linked or any(r['torrent_id'] not in scope
+                            or r['obligations'].get(kind, {}).get('status') != 'clear'
+                            or r['obligations'][kind].get('checked_at') != sync.get('checked_at')
+                            or not fresh(r['obligations'][kind]) for r in linked):
+                        return 'UNKNOWN'
+                    continue
                 if (sync.get('verification_method') == 'authenticated_complete_site_page_hashes'
                         and isinstance(hashes, list) and all(infohash(h) == h for h in hashes)):
                     if target in hashes: return 'PROTECTED'

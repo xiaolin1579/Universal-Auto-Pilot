@@ -254,7 +254,8 @@ class ListingReconciliationTests(StoreFixture):
 class ObligationParserTests(unittest.TestCase):
     def test_empty_and_vip_pages(self):
         self.assertEqual(parse_snapshot('BEARBIT','hr',HR_EMPTY,ORIGIN+'/myhr.php')[0],set())
-        self.assertEqual(parse_snapshot('BEARBIT','hr',AUTH+'<div class="vipbox">VIP</div>',ORIGIN+'/myhr.php')[0],set())
+        with self.assertRaises(UploadBlocked):
+            parse_snapshot('BEARBIT','hr',AUTH+'<div class="vipbox">VIP</div>',ORIGIN+'/myhr.php')
         self.assertEqual(parse_snapshot('BEARBIT','quest_seed',QUEST_EMPTY,ORIGIN+'/mybonus.php')[0],set())
 
     def test_unrecognized_or_logged_out_pages_are_not_empty_proof(self):
