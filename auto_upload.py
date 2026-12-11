@@ -832,10 +832,12 @@ class UploadWorker:
         # Revalidate live source; Cleaner holds it while this job is active.
         log_event('stage', job, stage='check_source')
         source = Path(job['source_artifact']).read_bytes()
-        live = client.inventory(job['source_hash'])
+        import asyncio
+        live, files = await asyncio.to_thread(
+            lambda: (client.inventory(job['source_hash']), client.files(job['source_hash'])))
         if client.name != job['source_node'] or live.get('save_path') != job['save_path']:
             raise UploadBlocked('Source client or save path changed; prepare a new job')
-        verify_completed(source, live, client.files(job['source_hash']))
+        verify_completed(source, live, files)
         log_event('stage', job, stage='load_form')
         form = await adapter.load_form(job)
         job, variant = await self.variant(job, source, form, client)

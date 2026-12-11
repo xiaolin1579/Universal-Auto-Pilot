@@ -284,10 +284,16 @@ async def execute(args, app):
                                                         confirmed_not_published=args.confirm_not_published)
             elif args.command == 'adopt-seeding':
                 result = await asyncio.to_thread(worker.adopt_active_target, job['id'], client)
-            elif args.command == 'reconcile-seed':
-                result = await asyncio.to_thread(worker.reconcile_seed, job['id'], client)
             else:
-                result = await asyncio.to_thread(worker.seed, job['id'], client, cfg.get('enable_resume') is True)
+                from upload_pipeline import ClientAccess, StorageSeedGate
+                access = ClientAccess(lambda unused: client)
+                guarded = access.client(node)
+                gate = StorageSeedGate(app, ledger, [(node, config)], access)
+                operation = (lambda: worker.reconcile_seed(job['id'], guarded)) if args.command == 'reconcile-seed' else None
+                result, deferred = await asyncio.to_thread(gate.run, worker, job['id'], guarded,
+                    cfg.get('enable_resume') is True, 0, app.stop_event.is_set, operation)
+                if deferred:
+                    raise UploadBlocked('Recheck deferred: ' + deferred)
         notices.record(result)
         outcome = {'id': result['id'], 'state': result['state'], 'target_site': result['target_site']}
         if args.command == 'retry-publication':

@@ -171,6 +171,23 @@ class RtorrentUploadClient:
             raise UploadBlocked('rTorrent destination directory contains unsupported command characters')
         return directory
 
+    def checking_hashes(self):
+        self.capabilities()
+        rows = self.rpc('d.multicall2', '', 'main', 'd.hash=', 'd.hashing=')
+        if not isinstance(rows, (list, tuple)):
+            raise UploadBlocked('Invalid rTorrent recheck inventory')
+        hashes, seen = set(), set()
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) != 2:
+                raise UploadBlocked('Invalid rTorrent recheck inventory')
+            digest = self._hash(row[0])
+            if digest in seen:
+                raise UploadBlocked('Duplicate hash in rTorrent recheck inventory')
+            seen.add(digest)
+            if self._number(row[1]) != 0:
+                hashes.add(digest)
+        return hashes
+
     def inventory(self, target, missing_ok=False):
         self.capabilities()
         target = self._hash(target)

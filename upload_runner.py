@@ -1,6 +1,7 @@
 """Opt-in runtime integration. No website publication unless enable_publish is true."""
 from auto_upload import UploadBlocked
 import asyncio
+import threading
 from collections import Counter
 from copy import deepcopy
 from time import monotonic
@@ -14,6 +15,7 @@ from torrent_metainfo import verify_completed
 from upload_sites import BrowserSite
 from upload_notifications import UploadNotifications, safe_error
 from upload_schedule import UploadSchedule
+from upload_pipeline import ClientAccess, StorageSeedGate
 from upload_cache import SourceCache
 from upload_browser_recovery import browser_disconnected, recover_browser
 
@@ -271,6 +273,11 @@ async def run_cycle(app, active_nodes):
     worker = UploadWorker(ledger, enable_publish=cfg.get('enable_publish') is True,
                           category_review=category_settings(cfg, getattr(app, 'BASE_DIR', '.')))
     session = UploadSession(app)
+    access = ClientAccess(lambda node: client_for(app, node))
+    seed_gate = StorageSeedGate(app, ledger, active_nodes, access)
+    seed_task = None
+    seed_meta = None
+    seed_stop = threading.Event()
     nodes = {node.name: node for node, _ in active_nodes}
     outcomes = []
     skipped = Counter()
@@ -285,7 +292,7 @@ async def run_cycle(app, active_nodes):
     reserved_discovery = False
     def stopping():
         event = getattr(app, 'stop_event', None)
-        return event is not None and event.is_set()
+        return seed_stop.is_set() or (event is not None and event.is_set())
     limit = max(1, min(int(cfg.get('max_jobs_per_cycle', 1)), 10))
     log_event('cycle_start', nodes=len(nodes), max_jobs=limit,
               publish=cfg.get('enable_publish') is True, seed=cfg.get('enable_seed') is True,
@@ -297,10 +304,73 @@ async def run_cycle(app, active_nodes):
             log_event('job_skip', job, reason=reason)
 
     def at_limit():
-        if len(outcomes) >= limit:
+        if len(outcomes) + int(seed_task is not None) >= limit:
             log_event('cycle_limit', processed=len(outcomes), max_jobs=limit, remaining=max(0, queued-considered))
             return True
         return False
+
+    def record_result(job, job_started, *, completed=None, deferred=None):
+        notices.record(job)
+        outcome = {'id': job['id'], 'state': job['state']}
+        if deferred:
+            outcome['deferred'] = deferred
+            skip(job, deferred)
+        outcomes.append(outcome)
+        log_event('job_result', job, elapsed_seconds=round((completed or monotonic())-job_started, 2))
+
+    async def record_error(job, exc, job_started, *, web=True):
+        if web:
+            await recover_browser(session, exc)
+        current = ledger.get(job['id'])
+        reason = safe_error(exc, current)
+        log_event('job_error', current, reason=reason, error_type=type(exc).__name__,
+                  elapsed_seconds=round(monotonic()-job_started, 2))
+        notices.record(current, reason)
+        outcome = {'id': job['id'], 'state': current['state'], 'error': reason}
+        if current['state'] == 'publication_uncertain' and current.get('last_publication_failure'):
+            outcome['publication_failure'] = current['last_publication_failure']
+        outcomes.append(outcome)
+
+    async def finish_seed():
+        nonlocal seed_task, seed_meta, status
+        if seed_task is None:
+            return
+        task, (job, job_started) = seed_task, seed_meta
+        try:
+            try:
+                result, deferred, completed = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                seed_stop.set()
+                try:
+                    await asyncio.shield(task)
+                except Exception as exc:
+                    await record_error(job, exc, job_started, web=False)
+                raise
+            record_result(result, job_started, completed=completed, deferred=deferred)
+            if stopping():
+                status = 'stopped'
+        except Exception as exc:
+            await record_error(job, exc, job_started, web=False)
+        finally:
+            if task.done():
+                seed_task = seed_meta = None
+
+    async def seed_in_background(job, client, job_started):
+        nonlocal seed_task, seed_meta
+        # Bound memory and queue depth: one client worker and one web job ahead.
+        await finish_seed()
+        if stopping():
+            record_result(ledger.get(job['id']), job_started)
+            return
+        log_event('job_start', job, stage='seed')
+        log_event('seed_queued', job)
+        async def run_seed():
+            result, deferred = await asyncio.to_thread(seed_gate.run, worker, job['id'], client,
+                cfg.get('enable_resume') is True, recheck_wait, stopping)
+            return result, deferred, monotonic()
+        seed_meta = (job, job_started)
+        seed_task = asyncio.create_task(run_seed())
+        await asyncio.sleep(0)
 
     async def process_job(job, node, *, newly_prepared=False):
         nonlocal status
@@ -323,7 +393,7 @@ async def run_cycle(app, active_nodes):
                         outcomes.append({'id': job['id'], 'state': job['state']})
                         log_event('job_result', job, elapsed_seconds=round(monotonic()-job_started, 2))
                     return
-            client = client_for(app, node)
+            client = access.client(node)
             acted = newly_prepared
             if job['state'] in ('draft', 'prepared') and cfg.get('enable_publish') is True and not stopping():
                 log_event('job_start', job, stage='publish')
@@ -338,34 +408,23 @@ async def run_cycle(app, active_nodes):
                     acted = True
                     job = await worker.verify_publication(job['id'], adapter)
             if job['state'] in ('verified', 'rechecking', 'seed_uncertain') and cfg.get('enable_seed') is True and not stopping():
-                log_event('job_start', job, stage='seed')
-                acted = True
-                job = await asyncio.to_thread(worker.seed, job['id'], client, cfg.get('enable_resume') is True,
-                                              wait_seconds=recheck_wait, stopped=stopping)
+                await seed_in_background(job, client, job_started)
+                return
             if stopping(): status = 'stopped'
             if acted:
-                notices.record(job)
-                outcomes.append({'id': job['id'], 'state': job['state']})
-                log_event('job_result', job, elapsed_seconds=round(monotonic()-job_started, 2))
+                record_result(job, job_started)
             elif not stopping():
                 skip(job, 'seed_disabled' if job['state'] in ('verified', 'rechecking', 'seed_uncertain') else 'publish_disabled')
         except Exception as exc:
-            await recover_browser(session, exc)
-            current = ledger.get(job['id'])
-            reason = safe_error(exc, current)
-            log_event('job_error', current, reason=reason, error_type=type(exc).__name__,
-                      elapsed_seconds=round(monotonic()-job_started, 2))
-            notices.record(current, reason)
-            outcome = {'id': job['id'], 'state': current['state'], 'error': reason}
-            if current['state'] == 'publication_uncertain' and current.get('last_publication_failure'):
-                outcome['publication_failure'] = current['last_publication_failure']
-            outcomes.append(outcome)
+            await record_error(job, exc, job_started)
 
     async def discover_jobs():
         nonlocal discovered, status
         # Queue only completed hashes linked to BearBit by verified site_records.
         data = ledger.store.read()
         existing = {(j['source_hash'], j['target_site']) for j in data['upload_jobs'].values()}
+        records = list(data['site_records'].values())
+        del data
         configured = [r for r in cfg.get('rules', []) if isinstance(r, dict) and r.get('enable') is True]
         zones = sorted({r.get('source_zone') for r in configured if r.get('source_zone') in ('normal', 'special')})
         for node in nodes.values():
@@ -376,14 +435,14 @@ async def run_cycle(app, active_nodes):
                 log_event('inventory', node=node.name, reason='client_unsupported')
                 continue
             log_event('inventory', node=node.name, stage='read')
-            inventory = await asyncio.to_thread(node.get_all_torrents_info)
+            inventory = await asyncio.to_thread(access.inventory, node)
             if not isinstance(inventory, list):
                 log_event('inventory', node=node.name, reason='inventory_unavailable')
                 continue
             completed = {str(t.get('hash', '')).lower() for t in inventory
                          if t.get('progress') == 1 and t.get('amount_left') == 0}
             log_event('inventory', node=node.name, total=len(inventory), completed=len(completed))
-            for record in data['site_records'].values():
+            for record in records:
                 if getattr(session, '_web_unavailable', False) is True:
                     skipped['browser_unavailable'] += 1
                     return
@@ -406,7 +465,7 @@ async def run_cycle(app, active_nodes):
                         continue
                     try:
                         log_event('stage', node=node.name, source_hash=source_hash, stage='read_source_' + zone)
-                        client = client_for(app, node)
+                        client = access.client(node)
                         source_adapter = await session.adapter('BEARBIT')
                         cached = source_cache.get(cache_key)
                         if cached is None:
@@ -460,6 +519,7 @@ async def run_cycle(app, active_nodes):
             status = 'stopped'
             return outcomes
         jobs = schedule.ordered(list(ledger.store.read()['upload_jobs'].values()))
+        jobs.sort(key=lambda job: job['state'] != 'rechecking')
         queued = len(jobs)
         log_event('queue', queued=queued, counts=dict(Counter(job['state'] for job in jobs)))
         discovery = discover_jobs()
@@ -531,6 +591,7 @@ async def run_cycle(app, active_nodes):
             pass
         return outcomes
     except BaseException as exc:
+        seed_stop.set()
         status = 'failed'
         log_event('cycle_error', error_type=type(exc).__name__)
         raise
@@ -538,8 +599,11 @@ async def run_cycle(app, active_nodes):
         try:
             try:
                 try:
-                    if discovery is not None:
-                        await discovery.aclose()
+                    try:
+                        await finish_seed()
+                    finally:
+                        if discovery is not None:
+                            await discovery.aclose()
                 finally:
                     source_cache.clear()
                     await session.close()

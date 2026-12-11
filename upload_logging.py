@@ -13,6 +13,7 @@ EVENTS = {
     'queue': 'สถานะคิว', 'cycle_limit': 'ครบจำนวนงานต่อรอบ',
     'cycle_summary': 'จบรอบ', 'cycle_error': 'รอบทำงานขัดข้อง',
     'job_start': 'เริ่มทำงาน', 'job_skip': 'ข้ามงาน', 'job_result': 'ผลการทำงาน',
+    'seed_queued': 'ส่งงานตรวจไฟล์เบื้องหลัง',
     'job_error': 'งานหยุด', 'stage': 'ขั้นตอน', 'prepare_stage': 'เตรียมงาน',
     'browser_start': 'เปิดเบราว์เซอร์', 'site_login': 'ตรวจ session เว็บไซต์',
     'site_ready': 'เว็บไซต์พร้อม', 'browser_close': 'ปิดเบราว์เซอร์',
