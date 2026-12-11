@@ -60,6 +60,9 @@ def message_for(job, error=None):
         'cancelled': '🛑 Auto Upload: ยกเลิกงานแล้ว',
     }
     label = labels.get(job.get('state'))
+    if (job.get('state') == 'cancelled'
+            and job.get('cancellation', {}).get('reason') == 'duplicate_existing_other_uploader'):
+        label = '🛑 Auto Upload: ยกเลิกงานซ้ำของผู้อื่นแล้ว'
     if job.get('state') == 'seeding' and job.get('duplicate_resolution', {}).get('method') == 'existing_destination_torrent':
         label = '♻️ Auto Upload: ผูกรายการเดิมที่กำลัง seed แล้ว'
     if not label:

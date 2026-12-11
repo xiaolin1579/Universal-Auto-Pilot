@@ -338,7 +338,7 @@ class UploadLedger:
             'notifications', 'submission_started_at', 'last_publication_failure',
             'publication_history', 'publication_retry', 'publication_retry_check', 'publication_check',
             'publication_resolution', 'submission_signature', 'metainfo_preflight', 'duplicate_resolution',
-            'canonical_verification',
+            'canonical_verification', 'cancellation',
             'category_review', 'category_corrections', 'category_auto_fields', 'retention_check') if k in job}
         if job.get('repack'):
             public['repack'] = {k: deepcopy(job['repack'][k]) for k in (
@@ -550,6 +550,31 @@ class UploadLedger:
         if not str(listing.get('torrent_id', '')).isdigit() or not listing.get('details_url'):
             raise UploadBlocked('Publication has no verified listing identity')
         return self.transition(key, {'submitting', 'publication_uncertain'}, 'published', listing=listing)
+
+    def cancel_other_duplicate(self, key, expected):
+        """Cancel only a never-submitted queue entry with fresh verified ownership."""
+        from upload_ownership import confirmed_other_duplicate
+        from upload_sites import listing_identity
+        def apply(data):
+            current = data['upload_jobs'][key]
+            evidence = current.get('duplicate_check') or {}
+            if (current['state'] not in ('draft', 'prepared')
+                    or current.get('updated_at') != expected.get('updated_at')
+                    or not self.same_configuration(current, expected)
+                    or evidence != expected.get('duplicate_check')
+                    or not confirmed_other_duplicate(evidence)
+                    or any(current.get(k) for k in ('listing', 'target_hash', 'submission_started_at',
+                                                    'publication_history', 'publication_retry', 'repack_request', 'repack'))):
+                raise UploadBlocked('Only a verified other-uploader duplicate without publication history can be cancelled')
+            listing = evidence.get('listing') or {}
+            if listing_identity(current['target_site'], listing.get('details_url')) != listing:
+                raise UploadBlocked('Duplicate destination listing identity changed')
+            checked = stamp()
+            current.update(state='cancelled', updated_at=checked,
+                cancellation={'reason': 'duplicate_existing_other_uploader', 'checked_at': checked,
+                              'listing': deepcopy(listing), 'ownership': deepcopy(evidence['ownership'])})
+            return deepcopy(current)
+        return self.store.update(apply)
 
     @staticmethod
     def _adoptable_canonical_row(data, job, listing, target):
@@ -820,11 +845,21 @@ class UploadWorker:
         self.ledger.record_check(key, job, {'status': 'unknown', 'complete': False, 'reason': 'check_in_progress'})
         log_event('stage', job, stage='duplicate_check')
         evidence = await adapter.check_duplicates(job)
+        if (job['target_site'] in ('DEDBIT', 'BITSUSE')
+                and evidence.get('status') == 'duplicate' and evidence.get('complete') is True
+                and 'ownership' not in evidence):
+            from upload_ownership import inspect_ownership
+            evidence = {**evidence, 'ownership': await inspect_ownership(adapter, evidence['listing'])}
         if isinstance(evidence, dict):
             log_event('duplicate_result', job, status=evidence.get('status'), complete=evidence.get('complete'),
                       pages=evidence.get('pages'), candidates_checked=evidence.get('candidates_checked'), reason=evidence.get('reason'))
         if evidence.get('status') != 'clear' or evidence.get('complete') is not True:
             self.ledger.record_check(key, job, evidence)
+            from upload_ownership import confirmed_other_duplicate
+            if confirmed_other_duplicate(evidence):
+                result = self.ledger.cancel_other_duplicate(key, self.ledger.get(key))
+                log_event('state_change', result, reason='duplicate_existing_other_uploader')
+                return result
             raise UploadBlocked(duplicate_block_reason(evidence, job['target_site']))
         # Duplicate search navigates away: refresh nonce and validate fields once more.
         log_event('stage', job, stage='load_form')
