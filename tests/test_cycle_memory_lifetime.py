@@ -165,7 +165,7 @@ class IdleWaitCleanupTests(unittest.IsolatedAsyncioTestCase):
             stack.enter_context(patch.object(app, '_active_browser_instance', None))
             stack.enter_context(patch.object(app, 'load_full_config', return_value=config))
             stack.enter_context(patch.object(app, 'initialize_mapping', new=AsyncMock()))
-            stack.enter_context(patch('cleaner_obligations.refresh_cleaner_evidence', new=AsyncMock(
+            stack.enter_context(patch('cleaner_obligations.refresh_before_cleaner', new=AsyncMock(
                 side_effect=RuntimeError('failed') if fail else None)))
             stack.enter_context(patch.object(app, 'send_notify', new=AsyncMock()))
             stack.enter_context(patch.object(app, 'close_cycle_browser', new=close))

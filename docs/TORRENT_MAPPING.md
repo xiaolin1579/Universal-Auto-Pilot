@@ -107,9 +107,9 @@ H&R/Quest ของ BearBit ส่วนเว็บไซต์อื่นต�
 โดยไม่แก้สถานะ H&R/Quest ใน ledger และยังคง manual hold กับภาระที่รู้ว่าต้อง seed
 ดูรูปแบบ config ใน [NODE_CONFIG.md](NODE_CONFIG.md)
 
-ก่อนเริ่ม Cleaner ทุกรอบ ระบบเรียก `cleaner_obligations.refresh_cleaner_evidence()`
+ก่อนเริ่ม Cleaner ทุกรอบ ระบบใช้ `cleaner_obligations.cleaner_evidence_cycle()`
 โดยใช้ browser session เดียวสำหรับอ่านภาระและตรวจเพียร์ของงาน Auto Upload
-และปิด session เมื่ออ่านเสร็จ
+และปิด session หลัง Cleaner ของทุก node ทำงานเสร็จ ก่อนเริ่มค้นหางานรอบหลัก
 รวมรอบ Cross-Seed เพื่ออ่าน H&R/Seed Quest ของ BearBit โดยไม่ทำ maintenance,
 ดาวน์โหลดเนื้อหา หรือเริ่มงานใหม่ ตัวอ่านติดตาม pagination สูงสุด 20 หน้า
 และตรวจ identity/login/โครงสร้างทุกหน้า หากหน้าหนึ่งล้มเหลวจะคงการป้องกันไว้

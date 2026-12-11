@@ -5,6 +5,7 @@ retain protection. This collector never downloads payloads or changes tasks.
 """
 import asyncio
 import os
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit, parse_qs
 
@@ -212,6 +213,27 @@ async def refresh_before_cleaner(app, *, session=None):
             except Exception as exc:
                 print('[Cleaner Sync] browser_cleanup=failed error_type=' + type(exc).__name__)
     return result
+
+
+@asynccontextmanager
+async def cleaner_evidence_cycle(app):
+    """Share a session from obligation sync through candidate-only peer checks."""
+    from upload_runner import UploadSession
+    from auto_upload_retention import CleanerUploadChecks
+    session = UploadSession(app, 'cleaner_' + str(os.getpid()))
+    checks = CleanerUploadChecks(app, session)
+    try:
+        if not checks.stopping():
+            await refresh_before_cleaner(app, session=session)
+        yield checks
+    finally:
+        try:
+            await session.close()
+        except Exception as exc:
+            raise UploadBlocked('Cleaner browser cleanup failed: ' + type(exc).__name__) from None
+        print('[Cleaner Upload Summary] targets=' + str(len(checks.attempted))
+              + ' inspected=' + str(checks.inspected) + ' reused=' + str(checks.reused)
+              + ' failed_sites=' + str(len(checks.failed_sites)), flush=True)
 
 
 async def refresh_cleaner_evidence(app):

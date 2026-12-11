@@ -17,6 +17,7 @@ from torrent_store import fresh, stamp, utcnow
 from upload_sites import SITES, authenticated, listing_identity, trusted_url
 
 TTL_SECONDS = 300
+INSPECTION_TIMEOUT_SECONDS = 90
 NUMBER = r'(?:0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)'
 CROSS_SITE_VERIFY = {'BITSUSE': 'DEDBIT'}
 CROSS_SITE_METHOD = 'authenticated_cross_site_listing_and_peers'
@@ -164,6 +165,9 @@ async def inspect_upload(adapter, job, listing=None, *, method=DIRECT_METHOD,
         html, current = await adapter.open(listing['details_url'])
         stats = listing_stats(adapter.site, html, current, listing)
         proof['completed'] = stats['completed']
+        if proof['completed'] < 1:
+            proof.update(status='held', reason='completed_required')
+            return proof
         if stats['seeders'] == 0:
             proof.update(other_seeders=0, own_peers_excluded=True)
         else:
@@ -191,6 +195,95 @@ async def inspect_upload(adapter, job, listing=None, *, method=DIRECT_METHOD,
     return proof
 
 
+class CleanerUploadChecks:
+    """Inspect candidates on demand while the Cleaner thread waits for proof.
+
+    All browser work stays on the event loop, serialized in the shared session.
+    A failed website is tried once per cycle; unknown evidence never permits purge.
+    """
+    def __init__(self, app, session):
+        self.app, self.session = app, session
+        self.lock = asyncio.Lock()
+        self.attempted = set()
+        self.failed_sites = set()
+        self.observations = {}
+        self.inspected = 0
+        self.reused = 0
+
+    def stopping(self):
+        stop = getattr(self.app, 'stop_event', None)
+        return stop is not None and stop.is_set()
+
+    async def refresh(self, target):
+        async with self.lock:
+            if self.stopping() or target in self.attempted:
+                return []
+            self.attempted.add(target)
+            data = await asyncio.to_thread(self.app._mapping_store().read)
+            jobs = [j for j in data['upload_jobs'].values()
+                    if j.get('target_hash') == target and j.get('listing') and j.get('state') == 'seeding']
+            del data
+            result = []
+            for job in jobs:
+                if self.stopping():
+                    break
+                old = job.get('retention_check') or {}
+                if old.get('status') in ('ready', 'held', 'failed') and fresh(old):
+                    continue
+                site, listing = verification_target(job)
+                method = DIRECT_METHOD if site == job['target_site'] else CROSS_SITE_METHOD
+                verify_site = None if method == DIRECT_METHOD else site
+                proof = observation(job, method=method, verification_site=verify_site)
+                await self.app._store_call('record_upload_retention', job['id'], job, proof)
+                key = (site, listing['torrent_id'], target)
+                cached = self.observations.get(key)
+                if cached is not None and fresh(cached):
+                    # Bind shared observations to each job; never renew their age.
+                    for field in ('status', 'reason', 'checked_at', 'expires_at', 'completed',
+                                  'other_seeders', 'own_peers_excluded', 'canonical_hash_verified'):
+                        proof[field] = cached[field]
+                    self.reused += 1
+                elif site not in ('DEDBIT', 'BITSUSE'):
+                    proof.update(status='held', reason='unsupported_site')
+                elif site in self.failed_sites:
+                    proof.update(status='failed', reason='fetch_failed')
+                else:
+                    async def inspect():
+                        adapter = await self.session.adapter(site)
+                        return await inspect_upload(adapter, job, listing,
+                            method=method, verification_site=verify_site)
+                    try:
+                        proof = await asyncio.wait_for(inspect(), timeout=INSPECTION_TIMEOUT_SECONDS)
+                    except Exception:
+                        proof.update(status='failed', reason='fetch_failed')
+                    self.inspected += 1
+                    if proof['status'] == 'failed':
+                        self.failed_sites.add(site)
+                    self.observations[key] = dict(proof)
+                await self.app._store_call('record_upload_retention', job['id'], job, proof)
+                result.append(proof)
+                cross = '' if verify_site is None else ' verify=' + str(verify_site)
+                print('[Cleaner Upload] site=' + job['target_site'] + cross + ' job=' + job['id'][:12]
+                      + ' status=' + proof['status'] + ' reason=' + proof['reason']
+                      + ' other_seeders=' + str(proof['other_seeders'])
+                      + ' completed=' + str(proof['completed']), flush=True)
+            return result
+
+    async def run_cleaner(self, cleaner, *, force_emergency=False):
+        cleaner.upload_retention_refresher = self.refresh
+        task = asyncio.create_task(asyncio.to_thread(cleaner.process, force_emergency=force_emergency))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self.app.stop_event.set()
+            # Keep the session alive until the thread leaves the purge path.
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                pass
+            raise
+
+
 async def refresh_upload_retention(app, *, session=None):
     global_cfg = app.CFG.get('GLOBAL_CLEAN', {})
     stopping = lambda: getattr(app, 'stop_event', None) is not None and app.stop_event.is_set()
@@ -203,6 +296,7 @@ async def refresh_upload_retention(app, *, session=None):
             and j.get('state') == 'seeding'
             and not ((j.get('retention_check') or {}).get('status') in ('ready', 'held', 'failed')
                      and fresh(j['retention_check']))]
+    del data
     if not jobs: return []
     from upload_runner import UploadSession
     owns_session = session is None

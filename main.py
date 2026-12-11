@@ -5879,6 +5879,20 @@ class NodeCleaner:
             return False, "INVALID_HASH", None, []
 
         allowed, retention_reason = _mapping_store().upload_retention_status(target)
+        refresher = getattr(self, 'upload_retention_refresher', None)
+        if not allowed and callable(refresher) and self.enabled() and not stop_event.is_set():
+            # Cleaner runs in a worker. Browser/CDP work belongs to its event loop.
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if self._event_loop is not None and self._event_loop.is_running() and running_loop is not self._event_loop:
+                future = asyncio.run_coroutine_threadsafe(refresher(target), self._event_loop)
+                try:
+                    future.result()
+                except Exception as exc:
+                    print('[Cleaner Upload] refresh=failed error_type=' + type(exc).__name__)
+                allowed, retention_reason = _mapping_store().upload_retention_status(target)
         if not allowed:
             return False, retention_reason, None, []
 
@@ -14182,68 +14196,68 @@ async def main():
             active_nodes = []
             node_status_buffer = []
 
-            # Refresh authenticated obligation evidence before any cleanup,
-            # including Cross-Seed cycles that skip maintenance actions.
-            from cleaner_obligations import refresh_cleaner_evidence
-            await refresh_cleaner_evidence(sys.modules[__name__])
-            if stop_event.is_set():
-                break
+            # Keep one evidence session open until all node cleaners have finished.
+            # Upload peers are checked only when a candidate reaches the purge guard.
+            from cleaner_obligations import cleaner_evidence_cycle
+            async with cleaner_evidence_cycle(sys.modules[__name__]) as upload_checks:
+                if stop_event.is_set():
+                    break
 
-            # =================================================================
-            # 1. NODE SECTION (Checking & Cleanup & Update Trackers)
-            # =================================================================
-            print("\n🔌 NODE STATUS CHECKING...")
-            for n_cfg in CFG['NODES']:
-                if stop_event.is_set(): break
-                if not n_cfg.get('enable'): 
-                    continue
-                
-                node = CLIENTS.create(n_cfg)
+                # =================================================================
+                # 1. NODE SECTION (Checking & Cleanup & Update Trackers)
+                # =================================================================
+                print("\n🔌 NODE STATUS CHECKING...")
+                for n_cfg in CFG['NODES']:
+                    if stop_event.is_set(): break
+                    if not n_cfg.get('enable'):
+                        continue
 
-                if node.login():
-                    node.refresh_status()
-                    pre_free = node.free_gb
+                    node = CLIENTS.create(n_cfg)
 
-                    is_system_emergency = pre_free < 15.0 
+                    if node.login():
+                        node.refresh_status()
+                        pre_free = node.free_gb
 
-                    await asyncio.to_thread(NodeCleaner(node, n_cfg.get('clean_settings', {}), global_clean).process,
-                                            force_emergency=is_system_emergency)
-                    if stop_event.is_set():
-                        CLIENTS.close(node)
-                        break
-                    await asyncio.sleep(2)  
-                    if stop_event.is_set():
-                        CLIENTS.close(node)
-                        break
+                        is_system_emergency = pre_free < 15.0
 
-                    if hasattr(node, '_sweeper_force_start'):
-                        if n_cfg.get('allow_sweeper_auto_resume', False) is True:
-                            node._sweeper_force_start()
-                        else:
-                            print(
-                                f"🔒 [{node.name}] Sweeper Auto-Resume disabled "
-                                "(set allow_sweeper_auto_resume=true to opt in)"
-                            )
+                        cleaner = NodeCleaner(node, n_cfg, global_clean)
+                        await upload_checks.run_cleaner(cleaner, force_emergency=is_system_emergency)
+                        if stop_event.is_set():
+                            CLIENTS.close(node)
+                            break
+                        await asyncio.sleep(2)
+                        if stop_event.is_set():
+                            CLIENTS.close(node)
+                            break
 
-                    node.refresh_status()
-                    
-                    await node.sync_to_mapping()
-                    
-                    await _persist_cross_seed_linking()
+                        if hasattr(node, '_sweeper_force_start'):
+                            if n_cfg.get('allow_sweeper_auto_resume', False) is True:
+                                node._sweeper_force_start()
+                            else:
+                                print(
+                                    f"🔒 [{node.name}] Sweeper Auto-Resume disabled "
+                                    "(set allow_sweeper_auto_resume=true to opt in)"
+                                )
 
-                    gained = node.free_gb - pre_free
-                    if gained > 0.01:
-                        print(f"✨ [{node.name}] Cleaned up: {gained:.2f} GB recovered!")
+                        node.refresh_status()
 
-                    active_nodes.append((node, n_cfg))
-                    icon = "🟢"
-                else: 
-                    icon = "❌"
-                
-                line = f"{icon} [{node.name}] {getattr(node, 'stat_msg', 'N/A')}"
-                print(line)
-                node_status_buffer.append(line)
-                update_trackers(node)
+                        await node.sync_to_mapping()
+
+                        await _persist_cross_seed_linking()
+
+                        gained = node.free_gb - pre_free
+                        if gained > 0.01:
+                            print(f"✨ [{node.name}] Cleaned up: {gained:.2f} GB recovered!")
+
+                        active_nodes.append((node, n_cfg))
+                        icon = "🟢"
+                    else:
+                        icon = "❌"
+
+                    line = f"{icon} [{node.name}] {getattr(node, 'stat_msg', 'N/A')}"
+                    print(line)
+                    node_status_buffer.append(line)
+                    update_trackers(node)
 
             if stop_event.is_set():
                 break
