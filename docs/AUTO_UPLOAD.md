@@ -651,6 +651,16 @@ exception body ทั่วไป หรือ announce URL และกรอ�
 โดยไม่ล็อกอินซ้ำเพียงเพราะสลับแท็บ แต่ละรอบทำงานตามลำดับทีละเว็บ
 กลับไปใช้แท็บแยกต่อเว็บได้ด้วย `SETTING.browser_reuse_upload_tab: false`
 
+เมื่อช่องเชื่อมต่อ Chrome/CDP หลุด ระบบตรวจ socket และสถานะ process ก่อนใช้ adapter เดิม
+ปิด browser/profile/Xvfb ที่ยืนยัน ownership ได้ ล้างแคชแท็บ/ฟอร์มทุกเว็บ แล้วเปิดทดแทน
+ได้ไม่เกินหนึ่งครั้งต่อ session ของรอบนั้น การลองทันทีทำเฉพาะขั้นเปิดแท็บ/ล็อกอิน
+ไม่เรียกขั้นเผยแพร่ทั้งงานซ้ำ หากหลุดหลังเริ่มส่งฟอร์มยังคง `publication_uncertain`
+เพื่อรอตรวจผล เมื่อใช้สิทธิ์กู้คืนหมดจะพักการอ่านต้นทางและงานเว็บจนรอบถัดไป
+แต่ขั้นตรวจไฟล์และเริ่ม seed ที่ใช้เฉพาะ client ยังทำต่อได้
+รอบที่พักงานเว็บรายงาน `cycle_summary.status=browser_unavailable` และเหตุผลข้ามงาน
+มี log `browser_failure`, `browser_recovery`, `browser_unavailable` พร้อมสถานะ process
+`chrome_running`, `chrome_exited` หรือ `unverified` โดยไม่บันทึก URL/exception body
+
 ค่าเริ่มต้นคือ V8 heap 192 MB ต่อ renderer และ renderer สูงสุด 2 ตัวต่อ browser
 ปรับได้ด้วย `SETTING.browser_js_heap_mb` และ `SETTING.browser_renderer_process_limit`
  browser ของ Auto Upload ปิด images อัตโนมัติเมื่อไม่มีไซต์ UNLIMITZ ที่เปิดใช้งาน

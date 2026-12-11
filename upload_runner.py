@@ -15,6 +15,7 @@ from upload_sites import BrowserSite
 from upload_notifications import UploadNotifications, safe_error
 from upload_schedule import UploadSchedule
 from upload_cache import SourceCache
+from upload_browser_recovery import browser_disconnected, recover_browser
 
 
 def upload_browser_needs_images(app):
@@ -51,6 +52,8 @@ class UploadSession:
         self._first_tab_used = False
         self._shared_tab = None
         self._active_site = None
+        self._restart_remaining = 1
+        self._web_unavailable = False
         settings = (getattr(app, 'CFG', {}) or {}).get('SETTING') or {}
         self._reuse_tab = settings.get('browser_reuse_upload_tab', True) is True
 
@@ -64,6 +67,53 @@ class UploadSession:
         self._active_site = site
 
     async def adapter(self, site):
+        # Retrying this constructor can only repeat navigation/login, never a
+        # worker's publication or client operation.
+        for attempt in range(2):
+            if self._web_unavailable:
+                raise UploadBlocked('Browser connection unavailable until the next cycle')
+            try:
+                return await self._adapter(site)
+            except Exception as error:
+                if not browser_disconnected(error):
+                    raise
+                await self.connection_failed(error)
+                if attempt or self._web_unavailable:
+                    raise UploadBlocked('Browser connection unavailable until the next cycle') from error
+
+    async def connection_failed(self, error):
+        if not browser_disconnected(error):
+            return False
+        if self._web_unavailable:
+            return True
+        process = getattr(self.browser, '_process', None)
+        state = ('unverified' if process is None else
+                 'chrome_running' if process.returncode is None else 'chrome_exited')
+        log_event('browser_failure', error_type=type(error).__name__, status=state,
+                  counts={'restart_remaining': self._restart_remaining})
+        try:
+            closed = await self.close()
+        except Exception as cleanup_error:
+            self._web_unavailable = True
+            log_event('browser_unavailable', reason='cleanup_failed', error_type=type(cleanup_error).__name__)
+            return True
+        if not closed or self._restart_remaining == 0:
+            self._web_unavailable = True
+            log_event('browser_unavailable', reason='restart_budget_exhausted' if closed else 'cleanup_unverified')
+        else:
+            self._restart_remaining -= 1
+            log_event('browser_recovery', reason='fresh_session_before_next_read')
+        return True
+
+    async def _adapter(self, site):
+        if self.browser is not None:
+            process = getattr(self.browser, '_process', None)
+            code = getattr(process, 'returncode', None)
+            tabs = [adapter.tab for adapter in self.adapters.values()]
+            if self._shared_tab is not None: tabs.append(self._shared_tab)
+            if (type(code) is int or any(type(getattr(getattr(tab, 'socket', None), 'close_code', None)) is int
+                                        for tab in tabs)):
+                raise ConnectionError('Connection closed')
         if self.browser is None:
             self.adapters.clear()
             self._shared_tab = None
@@ -112,7 +162,7 @@ class UploadSession:
         if self.browser is not None:
             log_event('browser_close')
             if not self.app.kill_specific_browser():
-                return
+                return False
             self.adapters.clear()
             self._shared_tab = None
             self._active_site = None
@@ -120,6 +170,9 @@ class UploadSession:
             self._first_tab_used = False
             if await self.app.cleanup_profile():
                 self.app.kill_xvfb()
+            else:
+                return False
+        return True
 
 
 async def prepare_job(app, session, node, source_hash, details_url, zone, target_site=None):
@@ -297,6 +350,7 @@ async def run_cycle(app, active_nodes):
             elif not stopping():
                 skip(job, 'seed_disabled' if job['state'] in ('verified', 'rechecking', 'seed_uncertain') else 'publish_disabled')
         except Exception as exc:
+            await recover_browser(session, exc)
             current = ledger.get(job['id'])
             reason = safe_error(exc, current)
             log_event('job_error', current, reason=reason, error_type=type(exc).__name__,
@@ -330,6 +384,9 @@ async def run_cycle(app, active_nodes):
                          if t.get('progress') == 1 and t.get('amount_left') == 0}
             log_event('inventory', node=node.name, total=len(inventory), completed=len(completed))
             for record in data['site_records'].values():
+                if getattr(session, '_web_unavailable', False) is True:
+                    skipped['browser_unavailable'] += 1
+                    return
                 if stopping():
                     status = 'stopped'
                     return
@@ -361,12 +418,15 @@ async def run_cycle(app, active_nodes):
                         metadata = deepcopy(metadata)
                         rules = select_rules(cfg.get('rules', []), metadata)
                     except Exception as exc:
+                        await recover_browser(session, exc)
                         if isinstance(exc, UploadBlocked) and str(exc) in (
                                 'Source category is not present in this BearBit zone',
                                 'An explicit category rule is required for this BearBit category'):
                             source_errors.add(cache_key)
                         log_event('source_error', node=node.name, source_hash=source_hash,
                                   reason=safe_error(exc), error_type=type(exc).__name__)
+                        if getattr(session, '_web_unavailable', False) is True:
+                            return
                         continue
                     for rule in rules:
                         if stopping():
@@ -377,8 +437,11 @@ async def run_cycle(app, active_nodes):
                         try:
                             job = await _prepare_destination(app, session, client, source_hash, metadata, content, rule)
                         except Exception as exc:
+                            await recover_browser(session, exc)
                             log_event('source_error', node=node.name, source_hash=source_hash, site=rule['target_site'],
                                       stage='prepare_destination', reason=safe_error(exc), error_type=type(exc).__name__)
+                            if getattr(session, '_web_unavailable', False) is True:
+                                return
                             continue
                         discovered += 1
                         existing.add(pair)
@@ -410,6 +473,10 @@ async def run_cycle(app, active_nodes):
                 return outcomes
             if at_limit(): return outcomes
             considered += 1
+            if (getattr(session, '_web_unavailable', False) is True and job['state'] in
+                    ('draft', 'prepared', 'published', 'verification_failed', 'publication_uncertain')):
+                skip(job, 'browser_unavailable')
+                continue
             if (job['state'] == 'publication_uncertain' and not job.get('listing') and not job.get('target_hash')):
                 check = job.get('publication_check') or {}
                 attempts = check.get('attempts') if type(check.get('attempts')) is int else 0
@@ -423,6 +490,7 @@ async def run_cycle(app, active_nodes):
                         job = await worker.reconcile_publication(job['id'], adapter)
                         acted = True
                     except Exception as exc:
+                        await recover_browser(session, exc)
                         reason = safe_error(exc, ledger.get(job['id']))
                         log_event('job_error', ledger.get(job['id']), stage='reconcile_publication', reason=reason)
                         notices.record(ledger.get(job['id']), reason)
@@ -483,6 +551,8 @@ async def run_cycle(app, active_nodes):
                     if status == 'completed':
                         schedule.finish(len(outcomes) >= limit and not (limit == 1 and reserved_discovery))
                 finally:
+                    if status == 'completed' and getattr(session, '_web_unavailable', False) is True:
+                        status = 'browser_unavailable'
                     notices.record_summary(processed=len(outcomes), discovered=discovered,
                                            skipped=dict(skipped), status=status)
                     await notices.flush()
