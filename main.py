@@ -47,6 +47,7 @@ from pathlib import Path
 import traceback
 import urllib.parse
 from torrent_store import MappingStore, UPLOAD_HOLD_STATES
+from cleaner_prefilter import CleanerDenyFilter
 from client_registry import ClientAdapter, ClientRegistry
 from cross_seed_search import search_keywords, search_zones
 from cross_seed_validation import source_file_pairs, preflight_evidence
@@ -4371,7 +4372,7 @@ class QbitNode:
             if not self.login():
                 return False
 
-        all_qbt_torrents = self.get_all_torrents_info()
+        all_qbt_torrents = await asyncio.to_thread(self.get_all_torrents_info)
 
         if all_qbt_torrents is None:
             print(
@@ -5745,6 +5746,7 @@ class NodeCleaner:
         self.global_cfg = global_clean_cfg or {}
         self.site_key = getattr(self.node, "site_key", "UNKNOWN")
         self._db_cache = None
+        self.client_changed = False
         try:
             self._event_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -6210,6 +6212,7 @@ class NodeCleaner:
         try:
             print(f"🔄 [PURGE] Starting deletion sequence: {t_hash}")
 
+            self.client_changed = True
             self.node.reannounce_torrent(t_hash)
             if not self.node.stop_torrent(t_hash):
                 return False
@@ -6370,41 +6373,44 @@ class NodeCleaner:
             if not raw_torrents:
                 return {}
 
-            now = time.time()
-            for t in raw_torrents:
-                if stop_event.is_set() or not self.enabled():
-                    break
-                t_hash = t.get('hash')
-                if not t_hash: continue
+            with CleanerDenyFilter(_mapping_store(), self.global_cfg.get('site_obligations', {}), self.node.name) as denied:
+                now = time.time()
+                for t in raw_torrents:
+                    if stop_event.is_set() or not self.enabled():
+                        break
+                    t_hash = t.get('hash')
+                    if not t_hash: continue
 
-                # ใช้ Key ที่คุณสร้างไว้ใน get_all_torrents_info คือ 'ts_finished'
-                is_completed = t.get('is_rt_complete', False)
-                ts_finished = t.get('ts_finished', 0)
-                
-                # ถ้ายังไม่เสร็จ หรือไม่มีเวลาจบงาน ให้ข้าม
-                if not is_completed or ts_finished <= 0: 
-                    continue
+                    # ใช้ Key ที่คุณสร้างไว้ใน get_all_torrents_info คือ 'ts_finished'
+                    is_completed = t.get('is_rt_complete', False)
+                    ts_finished = t.get('ts_finished', 0)
 
-                try:
-                    age_hours = (now - float(ts_finished)) / 3600
-                    ratio = float(t.get('ratio', 0))
-                    # หมายเหตุ: ถ้าต้องการ up_speed/num_leechers ต้องดึงเพิ่มใน multicall2
-                    up_speed = float(t.get('up_speed', 0)) 
-                    leechers = float(t.get('leechers', 0))
-                except (ValueError, TypeError):
-                    continue
+                    # ถ้ายังไม่เสร็จ หรือไม่มีเวลาจบงาน ให้ข้าม
+                    if not is_completed or ts_finished <= 0:
+                        continue
 
-                remove_check = self._should_remove(ratio, age_hours, up_speed, leechers)
-                if remove_check:
-                    reason_key, header_msg = remove_check
-                    if self._hard_purge_sequence(t_hash):
-                        raw_name = t.get('name', 'Unknown')
-                        name_safeguard = raw_name[:27] + "..." if len(raw_name) > 27 else raw_name
-                        line = f"{name_safeguard} (R:{ratio:.2f}, {age_hours:.1f}h)"
-                        
-                        if reason_key not in res_grouped:
-                            res_grouped[reason_key] = {"header": header_msg, "torrents": []}
-                        res_grouped[reason_key]["torrents"].append(line)
+                    try:
+                        age_hours = (now - float(ts_finished)) / 3600
+                        ratio = float(t.get('ratio', 0))
+                        # หมายเหตุ: ถ้าต้องการ up_speed/num_leechers ต้องดึงเพิ่มใน multicall2
+                        up_speed = float(t.get('up_speed', 0))
+                        leechers = float(t.get('leechers', 0))
+                    except (ValueError, TypeError):
+                        continue
+
+                    remove_check = self._should_remove(ratio, age_hours, up_speed, leechers)
+                    if remove_check:
+                        if denied.reason(t_hash):
+                            continue
+                        reason_key, header_msg = remove_check
+                        if self._hard_purge_sequence(t_hash):
+                            raw_name = t.get('name', 'Unknown')
+                            name_safeguard = raw_name[:27] + "..." if len(raw_name) > 27 else raw_name
+                            line = f"{name_safeguard} (R:{ratio:.2f}, {age_hours:.1f}h)"
+
+                            if reason_key not in res_grouped:
+                                res_grouped[reason_key] = {"header": header_msg, "torrents": []}
+                            res_grouped[reason_key]["torrents"].append(line)
         except Exception as e:
             print(f"⚠️ [{self.node.name}] Cleanup Fetch Error: {e}")
         return res_grouped
@@ -6431,7 +6437,7 @@ class NodeCleaner:
             buffer_gb = 5.0 if is_emergency else 2.5
             target_free = required_gb + buffer_gb
             current_free = float(getattr(self.node, 'free_gb', 0.0))
-            
+
             if current_free >= target_free:
                 return True
 
@@ -6469,60 +6475,61 @@ class NodeCleaner:
             scannable_torrents = []
             current_ts = time.time()
 
-            for t in raw_torrents:
-                t_hash = t.get('hash')
-                if self.check_torrent_permission(t_hash) == "PROTECTED":
-                    continue
-    
-                # 1. กรองเวลาเริ่มต้นเพิ่มเข้าคิว (Grace Period พื้นฐาน 45 นาที)
-                ts_init = t.get('added_on', t.get('ts_init', 0))
-                if (current_ts - ts_init) < 2700:
-                    continue
+            with CleanerDenyFilter(_mapping_store(), self.global_cfg.get('site_obligations', {}), self.node.name) as denied:
+                for t in raw_torrents:
+                    t_hash = t.get('hash')
+                    if denied.reason(t_hash):
+                        continue
 
-                # 2. ดึงค่าสถานะไฟล์
-                t_size_gb = t.get('size_bytes', 0) / (1024**3)
-                t_ratio = t.get('ratio', 0.0)
-                try:
-                    progress_value = float(t.get('progress', 0))
-                    amount_left_value = float(t.get('amount_left', -1))
-                except (TypeError, ValueError, OverflowError):
-                    progress_value = 0.0
-                    amount_left_value = -1.0
+                    # 1. กรองเวลาเริ่มต้นเพิ่มเข้าคิว (Grace Period พื้นฐาน 45 นาที)
+                    ts_init = t.get('added_on', t.get('ts_init', 0))
+                    if (current_ts - ts_init) < 2700:
+                        continue
 
-                is_completed = (
-                    progress_value >= 0.999999
-                    and amount_left_value == 0
-                )
-    
-                # ดึงค่าความนิ่ง
-                upspeed = float(t.get('up_speed', 0))
-                leechers = float(t.get('leechers', 0))
-                is_stagnant = (upspeed == 0 and leechers == 0)
+                    # 2. ดึงค่าสถานะไฟล์
+                    t_size_gb = t.get('size_bytes', 0) / (1024**3)
+                    t_ratio = t.get('ratio', 0.0)
+                    try:
+                        progress_value = float(t.get('progress', 0))
+                        amount_left_value = float(t.get('amount_left', -1))
+                    except (TypeError, ValueError, OverflowError):
+                        progress_value = 0.0
+                        amount_left_value = -1.0
 
-                # Use the normalized completion timestamp, never the add time.
-                try:
-                    ts_completed = float(t.get('ts_finished') or t.get('completion_on')
-                                         or t.get('completed_on') or 0)
-                except (TypeError, ValueError, OverflowError):
-                    ts_completed = 0.0
-                has_matured_after_complete = (
-                    is_completed and ts_completed > 0
-                    and current_ts - ts_completed >= 3600
-                )
-
-                t['_calculated_size_gb'] = t_size_gb
-                t['_calculated_ratio'] = t_ratio
-
-                if is_completed:
-                    # Require a verified completion age of at least one hour,
-                    # even for stagnant jobs and emergency reclaim.
-                    can_remove_completed = has_matured_after_complete and t_size_gb >= 1.0 and (
-                        is_emergency or t_ratio >= 1.0 or is_stagnant
+                    is_completed = (
+                        progress_value >= 0.999999
+                        and amount_left_value == 0
                     )
-        
-                    if can_remove_completed:
-                        scannable_torrents.append(t)
-            
+
+                    # ดึงค่าความนิ่ง
+                    upspeed = float(t.get('up_speed', 0))
+                    leechers = float(t.get('leechers', 0))
+                    is_stagnant = (upspeed == 0 and leechers == 0)
+
+                    # Use the normalized completion timestamp, never the add time.
+                    try:
+                        ts_completed = float(t.get('ts_finished') or t.get('completion_on')
+                                             or t.get('completed_on') or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        ts_completed = 0.0
+                    has_matured_after_complete = (
+                        is_completed and ts_completed > 0
+                        and current_ts - ts_completed >= 3600
+                    )
+
+                    t['_calculated_size_gb'] = t_size_gb
+                    t['_calculated_ratio'] = t_ratio
+
+                    if is_completed:
+                        # Require a verified completion age of at least one hour,
+                        # even for stagnant jobs and emergency reclaim.
+                        can_remove_completed = has_matured_after_complete and t_size_gb >= 1.0 and (
+                            is_emergency or t_ratio >= 1.0 or is_stagnant
+                        )
+
+                        if can_remove_completed:
+                            scannable_torrents.append(t)
+
 
 
             # 3. ให้คะแนนความคุ้มค่า (Scoring) เพื่อจัดลำดับการลบ
@@ -14214,54 +14221,23 @@ async def main():
 
                     node = CLIENTS.create(n_cfg)
 
-                    if node.login():
-                        node.refresh_status()
-                        pre_free = node.free_gb
-
-                        is_system_emergency = pre_free < 15.0
-
-                        cleaner = NodeCleaner(node, n_cfg, global_clean)
-                        await upload_checks.run_cleaner(cleaner, force_emergency=is_system_emergency)
-                        if stop_event.is_set():
-                            CLIENTS.close(node)
-                            break
-                        await asyncio.sleep(2)
-                        if stop_event.is_set():
-                            CLIENTS.close(node)
-                            break
-
-                        if hasattr(node, '_sweeper_force_start'):
-                            if n_cfg.get('allow_sweeper_auto_resume', False) is True:
-                                node._sweeper_force_start()
-                            else:
-                                print(
-                                    f"🔒 [{node.name}] Sweeper Auto-Resume disabled "
-                                    "(set allow_sweeper_auto_resume=true to opt in)"
-                                )
-
-                        node.refresh_status()
-
-                        await node.sync_to_mapping()
-
-                        await _persist_cross_seed_linking()
-
-                        gained = node.free_gb - pre_free
-                        if gained > 0.01:
-                            print(f"✨ [{node.name}] Cleaned up: {gained:.2f} GB recovered!")
-
+                    from node_maintenance import maintain_node
+                    if await maintain_node(sys.modules[__name__], node, n_cfg, global_clean, upload_checks):
                         active_nodes.append((node, n_cfg))
                         icon = "🟢"
                     else:
+                        CLIENTS.close(node)
                         icon = "❌"
 
                     line = f"{icon} [{node.name}] {getattr(node, 'stat_msg', 'N/A')}"
                     print(line)
                     node_status_buffer.append(line)
-                    update_trackers(node)
 
             if stop_event.is_set():
                 break
             if active_nodes:
+                from node_maintenance import maintenance_step
+                await maintenance_step('all', 'link_mapping', _persist_cross_seed_linking, stop=stop_event)
                 print("⏳ Waiting 5s for trackers to sync with All Trackers")
                 await asyncio.sleep(5)
 

@@ -134,6 +134,23 @@ Cleaner รู้จัก tracker แบบ exact host: `files.bit-sv.net`/`fil
 สวิตช์หลัก `CLEANER.enable` (หรือ `GLOBAL_CLEAN.enable` ใน config เดิม)
 และสวิตช์ Cleaner ของ node ใช้กับทั้ง Idle Cleanup และ Smart/Emergency Reclaim
 ส่วน reclaim ต้องเปิด `allow_space_reclaim` เพิ่มด้วย
+ก่อนตรวจ client/เพียร์ Cleaner ใช้ snapshot ledger ขนาดย่อหนึ่งชุดต่อช่วงกรอง
+เพื่อข้ามงาน `PROTECTED` หรือ `UNKNOWN` โดยไม่เรียก API ซ้ำทุกงาน
+snapshot เก็บเฉพาะสถานะงาน/ภาระ ไม่มีรายการ torrent หรือ metadata เนื้อหา และปล่อยเมื่อจบช่วงกรอง
+ผล snapshot ใช้ปฏิเสธได้เท่านั้น งานที่ผ่านยังต้องอ่าน client, ledger และหลักฐานสดใน guard เดิม
+รวมการตรวจซ้ำหลังตรวจไฟล์ร่วมและหลังหยุดงานก่อนลบ การเปลี่ยน manual hold หรือภาระระหว่างรอบ
+จึงยังป้องกันการลบได้ ส่วนผลปฏิเสธเก่าจะทำให้รอถึงรอบถัดไปและไม่ต่ออายุหลักฐาน
+ดูจำนวนที่ข้ามและเหตุผลจาก `[Cleaner Filter]`
+
+การตรวจโหนดอ่านสถานะครั้งแรกก่อน Cleaner หากไม่มีคำสั่งเปลี่ยน client และตัวอย่างสถานะ
+ยังอายุไม่ถึง 10 วินาที จะใช้ตัวอย่างนั้นต่อสำหรับรายงาน เมื่อเก่ากว่านั้นหรือมีคำสั่งเปลี่ยนงาน
+รวม Sweeper ที่เปิดไว้ จะอ่านสถานะใหม่ การรอ 2 วินาทีหลัง Cleaner ใช้เฉพาะกรณีมีคำสั่งเปลี่ยน client
+ถ้าการอ่านสถานะล้มเหลวจะไม่เปิด Cleaner หรือส่ง node นั้นไปค้นหาต่อ
+Login/status/reannounce ทำใน thread ตามลำดับเพื่อให้ event loop รับคำสั่งหยุดได้
+การเชื่อม mapping ข้าม node ทำครั้งเดียวหลังซิงก์ทุก node ดูเวลาของ `obligations`, `login`,
+`status_before`, `cleaner`, `status_after`, `mapping_sync`, `reannounce`, `browser_cleanup`
+และ `link_mapping` จาก `[Node Maintenance]` โดยไม่มี cookie, URL หรือข้อมูลล็อกอินใน log นี้
+
 Reclaim ตรวจพื้นที่หลังลบสำเร็จแต่ละงานและหยุดทันทีที่ถึงเป้าหมาย
 งานไฟล์ร่วมยังเก็บข้อมูลไว้ตาม guard เดิม และระบบตรวจ references ใหม่หลังหยุดงาน
 Cleaner ทำงานผ่าน worker thread เพื่อให้ event loop รับคำสั่งหยุดได้ระหว่างรอบ

@@ -220,15 +220,20 @@ async def cleaner_evidence_cycle(app):
     """Share a session from obligation sync through candidate-only peer checks."""
     from upload_runner import UploadSession
     from auto_upload_retention import CleanerUploadChecks
+    from node_maintenance import maintenance_step
     session = UploadSession(app, 'cleaner_' + str(os.getpid()))
     checks = CleanerUploadChecks(app, session)
     try:
         if not checks.stopping():
-            await refresh_before_cleaner(app, session=session)
+            await maintenance_step('all', 'obligations', lambda: refresh_before_cleaner(app, session=session),
+                                   stop=getattr(app, 'stop_event', None))
         yield checks
     finally:
         try:
-            await session.close()
+            closed = await maintenance_step('all', 'browser_cleanup', session.close,
+                                            stop=getattr(app, 'stop_event', None))
+            if closed is False:
+                raise UploadBlocked('Cleaner browser cleanup was not confirmed')
         except Exception as exc:
             raise UploadBlocked('Cleaner browser cleanup failed: ' + type(exc).__name__) from None
         print('[Cleaner Upload Summary] targets=' + str(len(checks.attempted))

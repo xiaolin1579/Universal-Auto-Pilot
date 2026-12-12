@@ -608,10 +608,16 @@ class MappingStore:
         return True, 'AUTO_UPLOAD_RETENTION_READY' if jobs else 'NOT_AUTO_UPLOAD'
 
     def protection_status(self, torrent_hash, required_sites=(), *, policy_sites=()):
+        if not infohash(torrent_hash):
+            return 'UNKNOWN'
+        return self.protection_from_snapshot(self.read(), torrent_hash, required_sites, policy_sites=policy_sites)
+
+    @staticmethod
+    def protection_from_snapshot(data, torrent_hash, required_sites=(), *, policy_sites=()):
+        """Evaluate a snapshot; Cleaner may use cached results only to deny work."""
         target = infohash(torrent_hash)
         if not target:
             return 'UNKNOWN'
-        data = self.read()
         if any(j['state'] in UPLOAD_HOLD_STATES and target in (j['source_hash'], j.get('target_hash'))
                for j in data['upload_jobs'].values()):
             return 'PROTECTED'

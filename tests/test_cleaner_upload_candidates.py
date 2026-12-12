@@ -127,7 +127,8 @@ class CandidateChecksTests(unittest.IsolatedAsyncioTestCase):
                 {'hash':self.target, 'is_rt_complete':True, 'ts_finished':time.time()-13*3600,
                  'ratio':3, 'up_speed':0, 'leechers':0}]),
             delete_torrent=Mock(), stop_torrent=Mock(), reannounce_torrent=Mock())
-        cleaner = app.NodeCleaner(node, {'enable':True}, {'enable':True})
+        cleaner = app.NodeCleaner(node, {'enable':True},
+            {'enable':True, 'site_obligations':{'BITSUSE':'cleaner_policy'}})
         cleaner._purge_qbit_get_json = Mock()
         with patch.object(app, '_mapping_store', lambda:self.store), patch.object(app, 'stop_event', self.flag):
             await self.checks.run_cleaner(cleaner)
@@ -144,7 +145,8 @@ class CandidateChecksTests(unittest.IsolatedAsyncioTestCase):
                 {'hash':self.target, 'is_rt_complete':True, 'ts_finished':time.time()-13*3600,
                  'ratio':3, 'up_speed':0, 'leechers':0}]),
             delete_torrent=Mock(), stop_torrent=Mock(), reannounce_torrent=Mock())
-        cleaner = app.NodeCleaner(node, {'enable':True}, {'enable':True})
+        cleaner = app.NodeCleaner(node, {'enable':True},
+            {'enable':True, 'site_obligations':{'BITSUSE':'cleaner_policy'}})
         cleaner._purge_qbit_get_json = Mock(return_value=(None, 'UNAVAILABLE'))
         registry = SimpleNamespace(adapter_for=lambda n:SimpleNamespace(client_type='qbit', purge_reader=None))
         with patch.object(app, '_mapping_store', lambda:self.store), patch.object(app, 'stop_event', self.flag), \
@@ -177,6 +179,18 @@ class CandidateChecksTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.adapter.open.await_count, 2)
         self.assertEqual(one[0]['status'], 'ready')
         self.assertEqual(two[0]['reason'], 'canonical_hash_mismatch')
+
+    async def test_unverified_obligations_skip_peer_work_before_native_client_checks(self):
+        node = SimpleNamespace(name='OnlyOne', get_all_torrents_info=Mock(return_value=[
+            {'hash':self.target, 'is_rt_complete':True, 'ts_finished':time.time()-13*3600,
+             'ratio':3, 'up_speed':0, 'leechers':0}]))
+        cleaner = app.NodeCleaner(node, {'enable':True}, {'enable':True})
+        cleaner._purge_qbit_get_json = Mock()
+        with patch.object(app, '_mapping_store', lambda:self.store), patch.object(app, 'stop_event', self.flag):
+            await self.checks.run_cleaner(cleaner)
+        self.session.adapter.assert_not_awaited()
+        cleaner._purge_qbit_get_json.assert_not_called()
+        self.assertEqual(self.checks.attempted, set())
 
     async def test_cancel_waits_for_worker_before_closing_shared_browser(self):
         started, finished = threading.Event(), threading.Event()
