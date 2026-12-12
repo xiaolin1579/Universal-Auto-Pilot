@@ -541,6 +541,22 @@ class BrowserSite:
         return self.form
 
     async def check_duplicates(self, job, max_pages=100, max_candidates=200):
+        # This path only reads search/listing pages and metainfo. A deadline
+        # cannot establish absence: incomplete checks must keep publication held.
+        seconds = (self.cfg.get('AUTO_UPLOAD') or {}).get('duplicate_check_timeout_seconds', 120)
+        if type(seconds) is not int or not 1 <= seconds <= 600:
+            raise UploadBlocked('Duplicate check timeout must be an integer from 1 to 600 seconds')
+        deadline = asyncio.get_running_loop().time() + seconds
+        try:
+            return await asyncio.wait_for(self._check_duplicates(job, max_pages, max_candidates), timeout=seconds)
+        except TimeoutError:
+            if asyncio.get_running_loop().time() < deadline:
+                raise
+            from upload_logging import log_event
+            log_event('duplicate_result', job, status='unknown', complete=False, reason='time_budget_exceeded')
+            return {'status': 'unknown', 'complete': False, 'reason': 'time_budget_exceeded'}
+
+    async def _check_duplicates(self, job, max_pages, max_candidates):
         if self.site == 'TORRENTDD':
             from torrentdd_upload import check_duplicates
             return await check_duplicates(self, job, max_pages, max_candidates)
@@ -560,6 +576,9 @@ class BrowserSite:
                 if url in seen: continue
                 if page_count >= max_pages: return {'status': 'unknown', 'complete': False, 'reason': 'page_budget_exceeded'}
                 seen.add(url); page_count += 1
+                if page_count == 1 or page_count % 10 == 0:
+                    from upload_logging import log_event
+                    log_event('duplicate_progress', job, pages=page_count, candidates_checked=len(checked))
                 html, actual = await self.open(url); soup = BeautifulSoup(html, 'html.parser')
                 if urlsplit(actual).path != path or not soup.select_one('input[name="search"]'):
                     return {'status': 'unknown', 'complete': False, 'reason': 'search_page_unverified'}

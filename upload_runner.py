@@ -304,6 +304,12 @@ async def run_cycle(app, active_nodes):
     cache_mb = cfg.get('source_cache_max_mb', 16)
     if type(cache_mb) is not int or not 0 <= cache_mb <= 128:
         raise UploadBlocked('Source cache budget must be an integer from 0 to 128 MiB')
+    discovery_sources = cfg.get('discovery_max_sources', 20)
+    discovery_seconds = cfg.get('discovery_max_seconds', 120)
+    if type(discovery_sources) is not int or not 1 <= discovery_sources <= 200:
+        raise UploadBlocked('Discovery source budget must be an integer from 1 to 200')
+    if type(discovery_seconds) is not int or not 1 <= discovery_seconds <= 600:
+        raise UploadBlocked('Discovery time budget must be an integer from 1 to 600 seconds')
     started = monotonic()
     ledger = ledger_for(app)
     notices = UploadNotifications(app, ledger)
@@ -458,91 +464,138 @@ async def run_cycle(app, active_nodes):
 
     async def discover_jobs():
         nonlocal discovered, status
-        # Queue only completed hashes linked to BearBit by verified site_records.
-        data = ledger.store.read()
-        existing = {(j['source_hash'], j['target_site']) for j in data['upload_jobs'].values()}
-        records = list(data['site_records'].values())
-        del data
-        configured = [r for r in cfg.get('rules', []) if isinstance(r, dict) and r.get('enable') is True]
-        zones = sorted({r.get('source_zone') for r in configured if r.get('source_zone') in ('normal', 'special')})
-        for node in nodes.values():
-            if stopping():
-                status = 'stopped'
-                return
-            if app.CLIENTS.adapter_for(node).upload_factory is None:
-                log_event('inventory', node=node.name, reason='client_unsupported')
-                continue
-            log_event('inventory', node=node.name, stage='read')
-            inventory = await asyncio.to_thread(access.inventory, node)
-            if not isinstance(inventory, list):
-                log_event('inventory', node=node.name, reason='inventory_unavailable')
-                continue
-            completed = {str(t.get('hash', '')).lower() for t in inventory
-                         if t.get('progress') == 1 and t.get('amount_left') == 0}
-            log_event('inventory', node=node.name, total=len(inventory), completed=len(completed))
-            for record in records:
+        discovery_started = monotonic()
+        deadline = discovery_started + discovery_seconds
+        paused = 0
+        attempts = 0
+        first_discovered = discovered
+        completed_by_node = {}
+        reason = 'exhausted'
+        try:
+            # Retain only source identities while web/client work overlaps.
+            data = ledger.store.read()
+            existing = {(j['source_hash'], j['target_site']) for j in data['upload_jobs'].values()}
+            records = [{k: r.get(k) for k in ('site', 'torrent_id', 'infohash')}
+                       for r in data['site_records'].values() if r.get('site') == 'BEARBIT' and r.get('infohash')]
+            del data
+            configured = [r for r in cfg.get('rules', []) if isinstance(r, dict) and r.get('enable') is True]
+            zones = sorted({r.get('source_zone') for r in configured if r.get('source_zone') in ('normal', 'special')})
+            supported = []
+            for node in nodes.values():
+                if app.CLIENTS.adapter_for(node).upload_factory is None:
+                    log_event('inventory', node=node.name, reason='client_unsupported')
+                else:
+                    supported.append(node)
+            candidates = [(node, record, zone) for node in supported for record in records for zone in zones
+                          if any(r.get('source_zone') == zone and (record['infohash'], r.get('target_site')) not in existing
+                                 for r in configured)]
+            for candidate in schedule.source_order(candidates):
+                node, record, zone = candidate
+                if stopping():
+                    status = 'stopped'; reason = 'stopped'
+                    return
                 if getattr(session, '_web_unavailable', False) is True:
                     skipped['browser_unavailable'] += 1
+                    reason = 'browser_unavailable'
                     return
-                if stopping():
-                    status = 'stopped'
+                if attempts >= discovery_sources or monotonic() >= deadline:
+                    reason = 'source_budget' if attempts >= discovery_sources else 'time_budget'
+                    log_event('discovery_limit', reason=reason, processed=attempts)
                     return
-                source_hash = record.get('infohash')
-                if record['site'] != 'BEARBIT' or source_hash not in completed: continue
+                source_hash = record['infohash']
+                pending = {r.get('target_site') for r in configured if r.get('source_zone') == zone
+                           and (source_hash, r.get('target_site')) not in existing}
+                if not pending:
+                    continue
+                if node.name not in completed_by_node:
+                    log_event('inventory', node=node.name, stage='read')
+                    inventory = await asyncio.to_thread(access.inventory, node)
+                    if not isinstance(inventory, list):
+                        log_event('inventory', node=node.name, reason='inventory_unavailable')
+                        completed_by_node[node.name] = set()
+                    else:
+                        completed_by_node[node.name] = {str(t.get('hash', '')).lower() for t in inventory
+                                                       if t.get('progress') == 1 and t.get('amount_left') == 0}
+                        log_event('inventory', node=node.name, total=len(inventory), completed=len(completed_by_node[node.name]))
+                    inventory = None
+                if source_hash not in completed_by_node[node.name]:
+                    continue
+                cache_key = (source_hash, record['torrent_id'], zone)
+                if cache_key in source_errors:
+                    skipped['source_already_checked'] += 1
+                    continue
+                schedule.source_attempted(candidate)
                 url = 'https://bearbit.org/details.php?id=' + record['torrent_id']
-                for zone in zones:
+                try:
+                    log_event('stage', node=node.name, source_hash=source_hash, stage='read_source_' + zone)
+                    client = access.client(node)
+                    source_adapter = await session.adapter('BEARBIT')
+                    cached = source_cache.get(cache_key)
+                    if cached is None:
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            reason = 'time_budget'
+                            log_event('discovery_limit', reason=reason, processed=attempts)
+                            return
+                        attempts += 1
+                        try:
+                            metadata, content = await asyncio.wait_for(
+                                source_adapter.read_source(url, source_hash, zone), timeout=remaining)
+                        except TimeoutError:
+                            if monotonic() < deadline:
+                                raise
+                            reason = 'time_budget'
+                            log_event('discovery_limit', reason=reason, processed=attempts)
+                            return
+                        source_cache.put(cache_key, (deepcopy(metadata), content))
+                    else:
+                        metadata, content = cached
+                    cached = None
+                    metadata = deepcopy(metadata)
+                    rules = select_rules(cfg.get('rules', []), metadata)
+                except Exception as exc:
+                    await recover_browser(session, exc)
+                    if isinstance(exc, UploadBlocked) and str(exc) in (
+                            'Source category is not present in this BearBit zone',
+                            'An explicit category rule is required for this BearBit category'):
+                        source_errors.add(cache_key)
+                    log_event('source_error', node=node.name, source_hash=source_hash,
+                              reason=safe_error(exc), error_type=type(exc).__name__)
+                    continue
+                for rule in rules:
                     if stopping():
-                        status = 'stopped'
+                        status = 'stopped'; reason = 'stopped'
                         return
-                    pending = {r.get('target_site') for r in configured if r.get('source_zone') == zone
-                               and (source_hash, r.get('target_site')) not in existing}
-                    if not pending: continue
-                    cache_key = (source_hash, record['torrent_id'], zone)
-                    if cache_key in source_errors:
-                        skipped['source_already_checked'] += 1
+                    pair = (source_hash, rule['target_site'])
+                    if pair in existing:
                         continue
                     try:
-                        log_event('stage', node=node.name, source_hash=source_hash, stage='read_source_' + zone)
-                        client = access.client(node)
-                        source_adapter = await session.adapter('BEARBIT')
-                        cached = source_cache.get(cache_key)
-                        if cached is None:
-                            metadata, content = await source_adapter.read_source(url, source_hash, zone)
-                            source_cache.put(cache_key, (deepcopy(metadata), content))
-                        else:
-                            metadata, content = cached
-                        cached = None
-                        metadata = deepcopy(metadata)
-                        rules = select_rules(cfg.get('rules', []), metadata)
+                        job = await _prepare_destination(app, session, client, source_hash, metadata, content, rule)
                     except Exception as exc:
                         await recover_browser(session, exc)
-                        if isinstance(exc, UploadBlocked) and str(exc) in (
-                                'Source category is not present in this BearBit zone',
-                                'An explicit category rule is required for this BearBit category'):
-                            source_errors.add(cache_key)
-                        log_event('source_error', node=node.name, source_hash=source_hash,
-                                  reason=safe_error(exc), error_type=type(exc).__name__)
+                        log_event('source_error', node=node.name, source_hash=source_hash, site=rule['target_site'],
+                                  stage='prepare_destination', reason=safe_error(exc), error_type=type(exc).__name__)
                         if getattr(session, '_web_unavailable', False) is True:
+                            reason = 'browser_unavailable'
                             return
                         continue
-                    for rule in rules:
-                        if stopping():
-                            status = 'stopped'
-                            return
-                        pair = (source_hash, rule['target_site'])
-                        if pair in existing: continue
-                        try:
-                            job = await _prepare_destination(app, session, client, source_hash, metadata, content, rule)
-                        except Exception as exc:
-                            await recover_browser(session, exc)
-                            log_event('source_error', node=node.name, source_hash=source_hash, site=rule['target_site'],
-                                      stage='prepare_destination', reason=safe_error(exc), error_type=type(exc).__name__)
-                            if getattr(session, '_web_unavailable', False) is True:
-                                return
-                            continue
-                        discovered += 1
-                        existing.add(pair)
+                    discovered += 1
+                    existing.add(pair)
+                    yielded = monotonic()
+                    reason = 'cycle_end'
+                    try:
                         yield job, node
+                    finally:
+                        # Also exclude publication time when the caller closes
+                        # the generator immediately after reaching its job quota.
+                        pause = monotonic() - yielded
+                        paused += pause
+                        deadline += pause
+                    reason = 'exhausted'
+        finally:
+            schedule.flush_sources()
+            log_event('discovery_summary', processed=attempts, discovered=discovered-first_discovered,
+                      reason=reason, elapsed_seconds=round(monotonic()-discovery_started-paused, 2))
 
     async def discover_one():
         try:
@@ -561,11 +614,23 @@ async def run_cycle(app, active_nodes):
         queued = len(jobs)
         log_event('queue', queued=queued, counts=dict(Counter(job['state'] for job in jobs)))
         discovery = discover_jobs()
-        if schedule.discovery_first and jobs:
+        # Start existing client work before a reserved discovery turn can wait
+        # on website navigation. The pending worker still reserves the job quota.
+        early_job = next((job for job in jobs if cfg.get('enable_seed') is True
+            and job['state'] in ('rechecking', 'verified', 'seed_uncertain')
+            and job.get('publication_retry', {}).get('manual_publish_required') is not True
+            and job['source_node'] in nodes and enabled_rule(cfg, job)), None)
+        if early_job is not None:
+            considered += 1
+            schedule.attempted(early_job)
+            await process_job(early_job, nodes[early_job['source_node']])
+        if schedule.discovery_first and jobs and not at_limit() and not stopping():
             reserved_discovery = await discover_one()
         # Ambiguous publication/in-flight adds stay held. Uncertain seed jobs
         # can only recover an existing verified target; they never repeat add.
         for job in jobs:
+            if early_job is not None and job['id'] == early_job['id']:
+                continue
             if stopping():
                 status = 'stopped'
                 return outcomes
