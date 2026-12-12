@@ -54,6 +54,8 @@ from cross_seed_validation import source_file_pairs, preflight_evidence
 from upload_client import QbitUploadClient, RtorrentUploadClient
 from deluge_client import DelugeNode, DelugeUploadClient
 from storage_telemetry import parse_size_gib, read_swizzin_storage_stats
+from storage_pressure import (storage_pressure, require_reuse_space,
+                              pending_downloads, number as storage_number)
 from node_config import load_config as load_node_config
 from browser_resources import release_stopped_profile
 import torrentdd_cross_seed
@@ -2755,6 +2757,7 @@ def _apply_storage_telemetry(node, storage):
 class QbitNode:
     def __init__(self, cfg):
         self.name, self.url = cfg["name"], cfg["url"].rstrip("/")
+        storage_pressure.bind(self, cfg)
         self.user, self.pw = cfg["qb_user"], cfg["qb_pass"]
         self.quota_gb = cfg.get("quota_gb", 0)
 
@@ -4650,6 +4653,7 @@ class QbitNode:
 class RtorrentNode:
     def __init__(self, cfg):
         self.name, self.url = cfg["name"], cfg["url"].rstrip("/")
+        storage_pressure.bind(self, cfg)
         self.rutorrent_url = cfg.get('rutorrent_url')
         self.user, self.pw = cfg["rt_user"], cfg["rt_pass"]
         self.quota_gb = cfg.get("quota_gb", 0)
@@ -5621,7 +5625,33 @@ def update_trackers(node):
         )
         return False
 
-def safe_add_torrent(node, content, site):
+def safe_add_torrent(node, content, site, *, node_config=None, active_nodes=None):
+
+    # Re-read immediately before admission, including unfinished downloads on
+    # other clients sharing the configured account/storage.
+    try:
+        if node_config is not None:
+            storage_pressure.bind(node, node_config)
+        if not node.refresh_status():
+            return False
+        size_gib = _extract_torrent_manifest(content)['total_size_bytes'] / 1024**3
+        config = node_config or getattr(node, '_storage_pressure_config', {})
+        peers = [node]
+        if config.get('storage_id'):
+            peers.extend(other for other, cfg in (active_nodes or [])
+                         if other is not node and cfg.get('storage_id') == config['storage_id'])
+        pending_sizes = [pending_downloads(peer) for peer in peers]
+        if any(not storage_number(value) for value in pending_sizes):
+            return False
+        pending = sum(pending_sizes)
+        if (not storage_pressure.download_allowed(node, required_gib=size_gib, pending_gib=pending)
+                or not storage_number(node.free_gb)
+                or node.free_gb - pending < size_gib + 5):
+            print(f'⏸️ [{node.name}] New download blocked by storage admission policy')
+            return False
+    except Exception as exc:
+        print('[Storage Pressure] admission_unverified error_type=' + type(exc).__name__)
+        return False
 
     # ตรวจสอบก่อนว่ามันเป็น callable หรือไม่
     if hasattr(node, 'add') and callable(node.add):
@@ -6266,6 +6296,18 @@ class NodeCleaner:
         
         # 2. จัดการโหมด Emergency หรือ Normal
         current_free = self._get_node_free_gb()
+        pressure = storage_pressure.observe(self.node)
+        target = storage_pressure.reclaim_target(self.node)
+        if (pressure.reclaim and target is not None
+                and getattr(self.node, 'allow_space_reclaim', False) is True):
+            print(f'[Storage Pressure] cleaner_reclaim used_percent={pressure.percent} '
+                  f'target_effective_free_gib={target:.2f} critical={pressure.critical}')
+            # The reclaim implementation rechecks every deletion and measures
+            # actual space after each success, including keep-files removals.
+            extra = 5.0 if pressure.critical else 2.5
+            ready = self.smart_reclaim_process(max(0, target-extra), is_emergency=pressure.critical)
+            print(f'[Storage Pressure] cleaner_target_reached={ready}')
+            return
         if force_emergency or (current_free < 10.0):
             print(f"🚨 [{self.node.name}] สถานะวิกฤต: พื้นที่เหลือ {current_free:.2f} GB")
             # ใช้ self.smart_reclaim_process หากคุณย้ายมันเข้ามาเป็น Method แล้ว
@@ -6434,6 +6476,7 @@ class NodeCleaner:
             if not self.node.refresh_status():
                 print(f"⚠️ [{self.node.name}] Reclaim aborted: storage status verification failed")
                 return False
+            storage_pressure.observe(self.node)
             buffer_gb = 5.0 if is_emergency else 2.5
             target_free = required_gb + buffer_gb
             current_free = float(getattr(self.node, 'free_gb', 0.0))
@@ -6559,6 +6602,7 @@ class NodeCleaner:
                     # available space and stop as soon as the target is met.
                     if not self.node.refresh_status():
                         return False
+                    storage_pressure.observe(self.node)
                     if self._get_node_free_gb() >= target_free:
                         print(f"📊 [RECLAIM RETURN AUDIT] free={self._get_node_free_gb():.2f}GB "
                               f"target={target_free:.2f}GB ready=True")
@@ -6575,6 +6619,7 @@ class NodeCleaner:
                 return False
 
             final_free = self._get_node_free_gb()
+            storage_pressure.observe(self.node)
             space_ready = final_free >= target_free
 
             print(
@@ -8832,7 +8877,8 @@ async def trigger_download_if_needed(t_id, t_name, t_size_gb, details_url, downl
 
                 # Add permitted only after confirmed Not Found.
 
-                result = safe_add_torrent(node_obj, raw_data_bytes, site)
+                result = safe_add_torrent(node_obj, raw_data_bytes, site,
+                                          node_config=n_cfg, active_nodes=active_nodes)
                 if result:
                     print(f"✅ [Success] {node_obj.name} | {t_name[:30]}")
                     asyncio.create_task(handle_thanks_click(browser_instance, details_url))
@@ -9289,7 +9335,8 @@ def get_node_dynamic_cap(node, disk_type):
     start = time.time()
     
     try:
-        node.refresh_status()
+        if not node.refresh_status():
+            return 0, 10
         latency = (time.time() - start) * 1000
         # ปรับตัวหาร Latency ให้ 'ใจดี' ขึ้น บอทจะได้ไม่กลัวความหน่วงเล็กน้อย
         div = 150 if disk_type == 'HDD' else 80
@@ -9298,6 +9345,12 @@ def get_node_dynamic_cap(node, disk_type):
         node.is_connected = False
         proxy_wait = 10 # ลด penalty เมื่อ API error เพื่อให้กลับมาทำงานไวขึ้น
         print(f"⚠️ [{node.name}] API Error: {e}")
+        return 0, proxy_wait
+
+    pressure = storage_pressure.observe(node)
+    if not storage_pressure.download_allowed(node):
+        print(f'[Storage Pressure] admission_paused used_percent={pressure.percent}')
+        return 0, proxy_wait
 
     # --- [ปรับปรุง Space Factor: สายเปย์] ---
     # ยอมให้รับงานหนักได้จนถึงพื้นที่เหลือ 30%
@@ -9350,6 +9403,9 @@ def get_node_dynamic_cap(node, disk_type):
         final_cap = 0
     else:
         final_cap = max(3, calculated_cap)
+
+    if pressure.percent is not None and pressure.percent >= 85 and final_cap > 0:
+        final_cap = max(1, final_cap // 2)
 
     print(
         f"[CAP AUDIT] [{node.name}] "
@@ -12366,7 +12422,8 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
 
                                         result = False
                                         if 'safe_add_torrent' in globals():
-                                            result = safe_add_torrent(node_obj, raw_bytes, site)
+                                            result = safe_add_torrent(node_obj, raw_bytes, site,
+                                                node_config=n_cfg, active_nodes=active_nodes)
                                         elif hasattr(node_obj, 'add_torrent'):
                                             result = await node_obj.add_torrent(
                                                 torrent_bytes=raw_bytes,
@@ -13243,6 +13300,8 @@ def run_opt_in_new_hash_cross_seed(matches, active_nodes, *, dry_run=False):
                     {},
                 )
 
+            storage_pressure.bind(node, node_cfg)
+            require_reuse_space(node)
             added = node.add(
                 content=bytes(content),
                 site_name=site,

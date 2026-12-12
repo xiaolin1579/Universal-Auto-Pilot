@@ -3,9 +3,10 @@ from auto_upload import UploadBlocked, upload_filename
 from torrent_store import infohash
 from torrent_metainfo import _extract_torrent_info_hash
 from upload_logging import log_event
+from storage_pressure import UploadStorageGuard
 
 
-class QbitUploadClient:
+class QbitUploadClient(UploadStorageGuard):
     def __init__(self, node):
         self.node, self.name = node, node.name
 
@@ -92,7 +93,7 @@ class QbitUploadClient:
         return False
 
 
-class RtorrentUploadClient:
+class RtorrentUploadClient(UploadStorageGuard):
     """Strict XML-RPC adapter; never use the node's auto-starting add fallback."""
     COLUMNS = ('d.hash', 'd.name', 'd.size_bytes', 'd.left_bytes', 'd.complete',
                'd.state', 'd.is_active', 'd.hashing', 'd.is_hash_checked',

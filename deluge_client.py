@@ -12,6 +12,7 @@ from auto_upload import UploadBlocked, upload_filename
 from deluge_rpc import DaemonRPC, DaemonRPCError
 from torrent_metainfo import _extract_torrent_manifest, payload_signature, verify_completed
 from torrent_store import infohash
+from storage_pressure import UploadStorageGuard, storage_pressure
 
 
 class DelugeError(UploadBlocked):
@@ -60,6 +61,7 @@ class DelugeNode:
 
     def __init__(self, cfg, *, storage_reader=None, mapper=None):
         self.name = cfg['name']; self.url = cfg['url'].rstrip('/')
+        storage_pressure.bind(self, cfg)
         self.client_id = cfg.get('id')
         try:
             parsed = urlsplit(self.url)
@@ -517,7 +519,7 @@ class DelugeNode:
         return True
 
 
-class DelugeUploadClient:
+class DelugeUploadClient(UploadStorageGuard):
     def __init__(self, node):
         self.node, self.name = node, node.name
 

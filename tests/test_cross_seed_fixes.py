@@ -26,6 +26,8 @@ class CrossSeedFixture:
         self.source_info={'hash':self.source_hash.lower(),'name':'Series','progress':1,'amount_left':0,
             'total_size':1039,'save_path':'/data','content_path':'/data/Series','state':'uploading'}
         self.node=SimpleNamespace(name='test',url='https://client.example',auth=None,
+            refresh_status=Mock(return_value=True),free_gb=100,
+            get_all_torrents_info=Mock(return_value=[]),
             get_torrent_file_manifest=Mock(side_effect=lambda _:copy.deepcopy(self.files)),
             add=Mock(side_effect=self.add),stop_torrent=Mock(),resume_torrent=Mock(),delete=Mock())
         self.node._execute_request=Mock(side_effect=self.request)

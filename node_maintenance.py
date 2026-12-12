@@ -5,6 +5,8 @@ import json
 import re
 
 from upload_logging import THAI_TIME
+from storage_alerts import storage_alerts
+from storage_pressure import storage_pressure
 
 STATUS_REUSE_SECONDS = 10
 
@@ -42,6 +44,7 @@ async def maintain_node(app, node, config, global_clean, upload_checks):
     async def step(stage, callback, threaded=False):
         return await maintenance_step(node.name, stage, callback, threaded=threaded, stop=stop)
     try:
+        storage_pressure.bind(node, config)
         if stop.is_set() or not await step('login', node.login, True):
             return False
         if stop.is_set() or not await step('status_before', node.refresh_status, True):
@@ -49,6 +52,12 @@ async def maintain_node(app, node, config, global_clean, upload_checks):
         if stop.is_set():
             return False
         sampled = loop.time(); pre_free = node.free_gb
+        storage_pressure.observe(node, config)
+        notify = getattr(app, 'send_notify', None)
+        if callable(notify):
+            await storage_alerts.check(node, config, notify)
+        if stop.is_set():
+            return False
         cleaner = app.NodeCleaner(node, config, global_clean)
         await step('cleaner', lambda: upload_checks.run_cleaner(cleaner, force_emergency=pre_free < 15))
         if stop.is_set():
@@ -61,11 +70,12 @@ async def maintain_node(app, node, config, global_clean, upload_checks):
             return False
         sweeper = getattr(node, '_sweeper_force_start', None)
         if callable(sweeper):
-            if config.get('allow_sweeper_auto_resume') is True:
+            if (config.get('allow_sweeper_auto_resume') is True
+                    and storage_pressure.download_allowed(node, config)):
                 changed = True
                 await step('sweeper', sweeper, True)
             else:
-                print('🔒 [' + node.name + '] Sweeper Auto-Resume disabled (set allow_sweeper_auto_resume=true to opt in)')
+                print('🔒 [' + node.name + '] Sweeper Auto-Resume skipped by config or storage policy')
         if stop.is_set():
             return False
         if changed or loop.time()-sampled >= STATUS_REUSE_SECONDS:
@@ -73,6 +83,11 @@ async def maintain_node(app, node, config, global_clean, upload_checks):
                 return False
         else:
             log_stage(node.name, 'status_after', 'reused_recent_sample', 0)
+        if stop.is_set():
+            return False
+        storage_pressure.observe(node, config)
+        if callable(notify):
+            await storage_alerts.check(node, config, notify)
         if stop.is_set():
             return False
         await step('mapping_sync', node.sync_to_mapping)

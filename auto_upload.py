@@ -177,6 +177,15 @@ def request_recheck(client, target):
     return False
 
 
+def check_reuse_space(client):
+    guard = getattr(client, 'check_reuse_space', None)
+    if callable(guard):
+        try:
+            guard()
+        except ValueError as exc:
+            raise UploadBlocked(str(exc)) from None
+
+
 def select_rules(rules, metadata):
     """Select one explicit category rule per destination for a verified source."""
     zone = metadata.get('zone')
@@ -838,6 +847,7 @@ class UploadWorker:
         if client.name != job['source_node'] or live.get('save_path') != job['save_path']:
             raise UploadBlocked('Source client or save path changed; prepare a new job')
         verify_completed(source, live, files)
+        await asyncio.to_thread(check_reuse_space, client)
         log_event('stage', job, stage='load_form')
         form = await adapter.load_form(job)
         job, variant = await self.variant(job, source, form, client)
@@ -870,6 +880,7 @@ class UploadWorker:
         path = write_artifact(self.ledger.artifacts, key, 'submission', variant, upload_filename(job))
         log_event('stage', job, stage='fill_form', metainfo_bytes=len(variant))
         await adapter.fill(job, path)
+        await asyncio.to_thread(check_reuse_space, client)
         self.ledger.claim_submission(key, job, evidence)
         log_event('state_change', job, state='submitting', stage='submit_form')
         try:
@@ -932,6 +943,7 @@ class UploadWorker:
         if job['state'] == 'verified':
             log_event('stage', job, stage='check_source_before_seed')
             content = self._seed_artifacts(job, client)
+            check_reuse_space(client)
             if stopped(): return self.ledger.get(key)
             if client.inventory(job['target_hash'], missing_ok=True) is not None:
                 job = self.reconcile_seed(key, client, automatic=True, stopped=stopped)
@@ -988,6 +1000,7 @@ class UploadWorker:
             log_event('job_skip', job, reason='resume_disabled')
             return job
         if stopped(): return self.ledger.get(key)
+        check_reuse_space(client)
         log_event('stage', job, stage='resume_seed', target_hash=job['target_hash'])
         if not client.resume(job['target_hash']):
             raise RuntimeError('Resume not confirmed')
@@ -1051,6 +1064,7 @@ class UploadWorker:
         if sorted((f['path'], f['size_bytes']) for f in client.files(job['target_hash'])) not in (sorted(expected), sorted(ordinary)):
             raise UploadBlocked('Existing target manifest differs from canonical torrent')
         if stopped(): return self.ledger.get(key)
+        check_reuse_space(client)
         # Claim before rechecking an existing target. Never send another add.
         self.ledger.transition(key, {job['state']}, 'adding',
                                seed_recovery={'method': 'existing_client_torrent', 'checked_at': stamp()})

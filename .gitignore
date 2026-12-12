@@ -1,5 +1,7 @@
 # Byte-compiled / optimized / DLL files
 __pycache__/
+storage_pressure.json
+storage_pressure.json.*.tmp
 *.py[cod]
 *$py.class
 
