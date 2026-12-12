@@ -17,7 +17,10 @@ from upload_notifications import UploadNotifications, safe_error
 from upload_schedule import UploadSchedule
 from upload_pipeline import ClientAccess, StorageSeedGate
 from upload_cache import SourceCache
-from upload_browser_recovery import browser_disconnected, recover_browser
+from upload_browser_recovery import BrowserPreparationTimeout, browser_disconnected, recover_browser
+
+SESSION_PREPARE_TIMEOUT_SECONDS = 120
+SESSION_CLEANUP_TIMEOUT_SECONDS = 30
 
 
 def upload_browser_needs_images(app):
@@ -56,6 +59,8 @@ class UploadSession:
         self._active_site = None
         self._restart_remaining = 1
         self._web_unavailable = False
+        self._prepare_stage = None
+        self._cleanup_pending = False
         settings = (getattr(app, 'CFG', {}) or {}).get('SETTING') or {}
         self._reuse_tab = settings.get('browser_reuse_upload_tab', True) is True
 
@@ -63,6 +68,7 @@ class UploadSession:
         # Callers finish one site's operation before requesting another adapter.
         # Keep cookies in the profile, but discard the previous site's DOM/form.
         if self._reuse_tab and self._shared_tab is not None and self._active_site != site:
+            self._prepare_stage = 'switch_site'
             await asyncio.wait_for(self._shared_tab.get('about:blank'), timeout=10)
             for adapter in self.adapters.values():
                 adapter.form = None
@@ -75,7 +81,24 @@ class UploadSession:
             if self._web_unavailable:
                 raise UploadBlocked('Browser connection unavailable until the next cycle')
             try:
-                return await self._adapter(site)
+                self._prepare_stage = 'check_session'
+                prepare_started = monotonic()
+                try:
+                    return await asyncio.wait_for(self._adapter(site), timeout=SESSION_PREPARE_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    log_event('session_timeout', site=site, stage=self._prepare_stage,
+                              reason='preparation_timeout', elapsed_seconds=round(monotonic()-prepare_started, 2))
+                    raise BrowserPreparationTimeout('Site session preparation timed out') from None
+            except asyncio.CancelledError:
+                # The caller may stop during cookies/login or a partial launch.
+                # Cancel preparation before closing; never reuse its half-ready tab.
+                self._web_unavailable = True
+                try:
+                    await self.close()
+                except Exception as cleanup_error:
+                    log_event('browser_unavailable', reason='cancel_cleanup_failed',
+                              error_type=type(cleanup_error).__name__)
+                raise
             except Exception as error:
                 if not browser_disconnected(error):
                     raise
@@ -128,6 +151,9 @@ class UploadSession:
         if config is None: raise UploadBlocked('Site is not enabled: ' + site)
         if self.browser is None:
             log_event('browser_start', site=site)
+            self._prepare_stage = 'launch_browser'
+            # launch_any_browser tracks Chrome/profile before start() completes.
+            self._cleanup_pending = True
             args = ['--proxy-server=' + os.environ['HTTPS_PROXY']] if os.environ.get('HTTPS_PROXY') else []
             self.browser = await self.app.launch_any_browser(
                 self.profile_name, args,
@@ -138,15 +164,18 @@ class UploadSession:
         if self._reuse_tab and self._shared_tab is not None:
             tab = self._shared_tab
         elif self._first_tab_used:
+            self._prepare_stage = 'open_tab'
             tab = await self.browser.get('about:blank', new_tab=True)
         else:
             # nodriver starts with a chrome://newtab page; navigate it instead
             # of leaving it open and creating another blank tab.
+            self._prepare_stage = 'open_tab'
             tab = await self.browser.get('about:blank')
             self._first_tab_used = True
         if self._reuse_tab:
             self._shared_tab = tab
         log_event('site_login', site=site)
+        self._prepare_stage = 'cookies_and_login'
         if not await self.app.ensure_site_logged_in(tab, config):
             raise RuntimeError('Site login failed: ' + site)
         async def tab_factory():
@@ -161,7 +190,7 @@ class UploadSession:
         return adapter
 
     async def close(self):
-        if self.browser is not None:
+        if self.browser is not None or self._cleanup_pending:
             log_event('browser_close')
             if not self.app.kill_specific_browser():
                 return False
@@ -170,8 +199,17 @@ class UploadSession:
             self._active_site = None
             self.browser = None
             self._first_tab_used = False
-            if await self.app.cleanup_profile():
+            self._cleanup_pending = True
+            cleanup_started = monotonic()
+            try:
+                cleaned = await asyncio.wait_for(self.app.cleanup_profile(), timeout=SESSION_CLEANUP_TIMEOUT_SECONDS)
+            except TimeoutError:
+                log_event('session_timeout', stage='cleanup_profile', reason='cleanup_deadline',
+                          elapsed_seconds=round(monotonic()-cleanup_started, 2))
+                raise
+            if cleaned:
                 self.app.kill_xvfb()
+                self._cleanup_pending = False
             else:
                 return False
         return True

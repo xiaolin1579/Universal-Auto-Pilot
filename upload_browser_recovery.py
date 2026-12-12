@@ -2,11 +2,15 @@
 from websockets.exceptions import ConnectionClosed
 
 
+class BrowserPreparationTimeout(TimeoutError):
+    """Only a timed-out session constructor may trigger browser replacement."""
+
+
 def browser_disconnected(error):
     seen = set()
     while isinstance(error, BaseException) and id(error) not in seen:
         seen.add(id(error))
-        if isinstance(error, ConnectionClosed):
+        if isinstance(error, (ConnectionClosed, BrowserPreparationTimeout)):
             return True
         if isinstance(error, ConnectionRefusedError) and any(
                 host in str(error) for host in ('127.0.0.1', '::1', 'localhost')):

@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import copy
 import io
@@ -9,7 +10,7 @@ from websockets.exceptions import ConnectionClosedError
 
 from auto_upload import UploadBlocked, UploadRejected
 from torrent_metainfo import _extract_torrent_info_hash
-from upload_browser_recovery import browser_disconnected
+from upload_browser_recovery import BrowserPreparationTimeout, browser_disconnected
 from upload_runner import UploadSession
 import test_single_cycle as fixtures
 
@@ -104,6 +105,143 @@ class SessionRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await self.session.connection_failed(error))
         self.app.kill_specific_browser.assert_not_called()
 
+    async def test_stalled_login_is_cancelled_before_a_single_replacement_is_started(self):
+        cancelled = asyncio.Event()
+        async def login(tab, config):
+            if tab is self.pages[0]:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            self.assertTrue(cancelled.is_set())
+            self.app.kill_specific_browser.assert_called_once()
+            return True
+        self.app.ensure_site_logged_in.side_effect = login
+        with patch('upload_runner.SESSION_PREPARE_TIMEOUT_SECONDS', .02):
+            adapter = await self.session.adapter('BEARBIT')
+        self.assertIs(adapter.tab, self.pages[1])
+        self.assertEqual(self.app.launch_any_browser.await_count, 2)
+        self.assertIn('session_timeout', self.output.getvalue())
+        self.assertIn('cookies_and_login', self.output.getvalue())
+
+    async def test_cookie_loading_deadline_cancels_before_navigation_and_recovers(self):
+        import main
+        cancelled = asyncio.Event()
+        async def cookies(*args):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        async def login(tab, config):
+            if tab is self.pages[0]:
+                return await main.ensure_site_logged_in(tab, {**config, 'base_url':'https://bearbit.org'})
+            return True
+        self.app.ensure_site_logged_in.side_effect = login
+        with patch.object(main, 'load_cookies_to_browser', new=AsyncMock(side_effect=cookies)), \
+                patch('upload_runner.SESSION_PREPARE_TIMEOUT_SECONDS', .02):
+            await self.session.adapter('BEARBIT')
+        self.assertTrue(cancelled.is_set())
+        self.pages[0].get.assert_not_awaited()
+        self.app.kill_specific_browser.assert_called_once()
+
+    async def test_partial_browser_launch_is_cleaned_even_before_browser_is_returned(self):
+        cancelled = asyncio.Event()
+        async def launch(*args, **kwargs):
+            if self.app.launch_any_browser.await_count == 1:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            self.assertTrue(cancelled.is_set())
+            self.app.kill_specific_browser.assert_called_once()
+            self.app.cleanup_profile.assert_awaited_once()
+            return self.browsers[1]
+        self.app.launch_any_browser.side_effect = launch
+        with patch('upload_runner.SESSION_PREPARE_TIMEOUT_SECONDS', .02):
+            adapter = await self.session.adapter('BEARBIT')
+        self.assertIs(adapter.tab, self.pages[1])
+        self.assertIn('launch_browser', self.output.getvalue())
+
+    async def test_initial_blank_tab_wait_is_bounded(self):
+        cancelled = asyncio.Event()
+        async def blank(*args, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        self.browsers[0].get.side_effect = blank
+        with patch('upload_runner.SESSION_PREPARE_TIMEOUT_SECONDS', .02):
+            adapter = await self.session.adapter('BEARBIT')
+        self.assertTrue(cancelled.is_set())
+        self.assertIs(adapter.tab, self.pages[1])
+        self.assertIn('open_tab', self.output.getvalue())
+
+    async def test_site_switch_timeout_discards_cached_forms_before_retry(self):
+        source = await self.session.adapter('BEARBIT')
+        async def blank(*args, **kwargs):
+            await asyncio.Event().wait()
+        source.tab.get.side_effect = blank
+        with patch('upload_runner.SESSION_PREPARE_TIMEOUT_SECONDS', .02):
+            destination = await self.session.adapter('DEDBIT')
+        self.assertIs(destination.tab, self.pages[1])
+        self.assertEqual(set(self.session.adapters), {'DEDBIT'})
+        self.assertIn('switch_site', self.output.getvalue())
+
+    async def test_repeated_preparation_timeouts_exhaust_budget_and_do_not_retry_per_job(self):
+        cancelled = []
+        async def login(tab, config):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(tab)
+        self.app.ensure_site_logged_in.side_effect = login
+        with patch('upload_runner.SESSION_PREPARE_TIMEOUT_SECONDS', .02):
+            for _ in range(6):
+                with self.assertRaises(UploadBlocked):
+                    await self.session.adapter('BEARBIT')
+        self.assertEqual(len(cancelled), 2)
+        self.assertEqual(self.app.launch_any_browser.await_count, 2)
+        self.assertEqual(self.app.kill_specific_browser.call_count, 2)
+        self.assertTrue(self.session._web_unavailable)
+
+    async def test_cleanup_timeout_retains_pending_cleanup_and_refuses_replacement(self):
+        async def blocked(*args, **kwargs):
+            await asyncio.Event().wait()
+        self.app.ensure_site_logged_in.side_effect = blocked
+        self.app.cleanup_profile.side_effect = blocked
+        with patch('upload_runner.SESSION_PREPARE_TIMEOUT_SECONDS', .02), \
+                patch('upload_runner.SESSION_CLEANUP_TIMEOUT_SECONDS', .02):
+            with self.assertRaises(UploadBlocked):
+                await self.session.adapter('BEARBIT')
+        self.assertEqual(self.app.launch_any_browser.await_count, 1)
+        self.assertTrue(self.session._cleanup_pending)
+        self.assertTrue(self.session._web_unavailable)
+        self.app.kill_xvfb.assert_not_called()
+        self.app.cleanup_profile.side_effect = None
+        self.app.cleanup_profile.return_value = True
+        await self.session.close()
+        self.assertFalse(self.session._cleanup_pending)
+        self.app.kill_xvfb.assert_called_once()
+
+    async def test_external_cancellation_cleans_up_and_propagates_without_retry(self):
+        entered, cancelled = asyncio.Event(), asyncio.Event()
+        async def login(*args):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        self.app.ensure_site_logged_in.side_effect = login
+        task = asyncio.create_task(self.session.adapter('BEARBIT'))
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(self.app.launch_any_browser.await_count, 1)
+        self.app.cleanup_profile.assert_awaited_once()
+        self.assertTrue(self.session._web_unavailable)
+
     def test_transport_recognizer_follows_wrapped_source_errors(self):
         error = UploadBlocked('destination form: ConnectionClosedError')
         error.__context__ = disconnected()
@@ -111,6 +249,8 @@ class SessionRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(browser_disconnected(ConnectionError('Connection closed')))
         self.assertTrue(browser_disconnected(ConnectionRefusedError("Connect call failed ('127.0.0.1', 1234)")))
         self.assertFalse(browser_disconnected(ValueError('ConnectionClosedError in page text')))
+        self.assertTrue(browser_disconnected(BrowserPreparationTimeout()))
+        self.assertFalse(browser_disconnected(TimeoutError()))
 
 
 class CycleRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -127,6 +267,16 @@ class CycleRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.run_round()
         self.assertEqual(self.job()['state'], 'publication_uncertain')
         self.session.connection_failed.assert_awaited_once_with(error)
+        await self.run_round()
+        self.assertEqual(self.site.submit.await_count, 1)
+        self.assertEqual(self.client.calls['add'], 0)
+
+    async def test_timeout_after_submit_never_replays_the_upload_post(self):
+        self.prepare()
+        self.site.submit.side_effect = BrowserPreparationTimeout('session interrupted after submit')
+        self.session.connection_failed = AsyncMock(return_value=True)
+        await self.run_round()
+        self.assertEqual(self.job()['state'], 'publication_uncertain')
         await self.run_round()
         self.assertEqual(self.site.submit.await_count, 1)
         self.assertEqual(self.client.calls['add'], 0)

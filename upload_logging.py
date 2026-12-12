@@ -17,6 +17,7 @@ EVENTS = {
     'job_error': 'งานหยุด', 'stage': 'ขั้นตอน', 'prepare_stage': 'เตรียมงาน',
     'browser_start': 'เปิดเบราว์เซอร์', 'site_login': 'ตรวจ session เว็บไซต์',
     'site_ready': 'เว็บไซต์พร้อม', 'browser_close': 'ปิดเบราว์เซอร์',
+    'session_timeout': 'เตรียมหรือปิด session เกินเวลารอ',
     'browser_failure': 'การเชื่อมต่อเบราว์เซอร์หลุด',
     'browser_recovery': 'เตรียมเปิดเบราว์เซอร์ใหม่',
     'browser_unavailable': 'พักงานเว็บจนถึงรอบถัดไป',

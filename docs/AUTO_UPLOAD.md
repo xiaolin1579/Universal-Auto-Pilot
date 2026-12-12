@@ -688,6 +688,17 @@ exception body ทั่วไป หรือ announce URL และกรอ�
 มี log `browser_failure`, `browser_recovery`, `browser_unavailable` พร้อมสถานะ process
 `chrome_running`, `chrome_exited` หรือ `unverified` โดยไม่บันทึก URL/exception body
 
+การเตรียม session แต่ละครั้งมี deadline 120 วินาที ครอบคลุมการเปิด Chrome/แท็บ
+สลับเว็บ โหลด cookie ตรวจ session และล็อกอิน หากค้างจะยกเลิกขั้นเตรียมก่อน
+ปิด browser เดิมและลองเตรียมใหม่ได้อีก 1 ครั้งตามงบกู้คืนเดิม ไม่ส่งฟอร์มอัปโหลดซ้ำ
+หากหมดเวลาอีกหรือยืนยัน cleanup ไม่ได้ จะพักงานเว็บจนรอบถัดไป โดยงาน client ยังทำต่อได้
+การปิด profile มีช่วงรอแยกสูงสุด 30 วินาที หากเปิด Chrome ค้างก่อนคืน instance
+ระบบยังปิด process/profile ที่แอปติดตามไว้ก่อนอนุญาตให้เปิดทดแทน
+มี log `session_timeout` ระบุขั้น `launch_browser`, `open_tab`, `switch_site`,
+`cookies_and_login` หรือ `cleanup_profile` พร้อมเวลาที่ใช้จริง
+เมื่อ caller ยกเลิกการเตรียม session ระบบปิด session ที่ยังไม่พร้อมและส่ง cancellation กลับ
+โดยไม่ลองล็อกอินซ้ำ ส่วน Cleaner ใช้ deadline ตรวจเว็บ 90 วินาทีตามเดิม และรอ cleanup แยก
+
 ค่าเริ่มต้นคือ V8 heap 192 MB ต่อ renderer และ renderer สูงสุด 2 ตัวต่อ browser
 ปรับได้ด้วย `SETTING.browser_js_heap_mb` และ `SETTING.browser_renderer_process_limit`
  browser ของ Auto Upload ปิด images อัตโนมัติเมื่อไม่มีไซต์ UNLIMITZ ที่เปิดใช้งาน
