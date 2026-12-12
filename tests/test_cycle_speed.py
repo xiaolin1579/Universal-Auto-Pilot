@@ -92,6 +92,8 @@ class EarlyHistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_normal_scan_skips_seen_row_before_detail_extraction(self):
         html = '<table>' + ''.join('<tr><td class="bb-titlecell"><a href="details.php?id='+tid+'">Example listing '+tid+'</a></td></tr>' for tid in ('1','2')) + '</table>'
         page = SimpleNamespace(get=AsyncMock(), get_content=AsyncMock(return_value=html))
+        page.evaluate = AsyncMock(side_effect=lambda expr: (
+            page.get.await_args.args[0] if 'location' in expr else 'complete'))
         browser = SimpleNamespace(get=AsyncMock(return_value=page), update_targets=AsyncMock())
         site = {'name':'BEARBIT','base_url':'https://bearbit.org','enable':True,
                 'target_urls':[{'name':'normal','url':'/viewno18sbx.php','enable':True}]}

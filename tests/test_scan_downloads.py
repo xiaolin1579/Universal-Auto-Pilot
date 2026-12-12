@@ -114,6 +114,8 @@ class ScanDownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_normal_scan_reaches_live_hash_check_without_html_download_navigation(self):
         html = '<table><tr><td class="bb-titlecell"><a href="details.php?id=1">Example torrent</a></td></tr></table>'
         tab = SimpleNamespace(get=AsyncMock(), get_content=AsyncMock(return_value=html))
+        tab.evaluate = AsyncMock(side_effect=lambda expr: (
+            tab.get.await_args.args[0] if 'location' in expr else 'complete'))
         browser = SimpleNamespace(get=AsyncMock(return_value=tab), update_targets=AsyncMock(), main_tab=tab)
         site = {'name': 'BEARBIT', 'base_url': 'https://bearbit.org', 'enable': True,
                 'target_urls': [{'name': 'normal', 'url': '/viewno18sbx.php', 'enable': True}]}

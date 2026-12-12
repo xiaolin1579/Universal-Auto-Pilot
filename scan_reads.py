@@ -50,3 +50,14 @@ def known_row_id(row, base_url):
         if len(values) == 1 and re.fullmatch(r'[0-9]+', values[0]):
             ids.add(values[0])
     return next(iter(ids)) if len(ids) == 1 else None
+
+
+def log_scan(site, stage, elapsed, **counts):
+    from datetime import datetime
+    import json
+    from upload_logging import THAI_TIME
+    fields = {'site':re.sub(r'[\x00-\x1f\x7f]', ' ', str(site))[:60], 'stage':stage,
+              'elapsed_seconds':round(elapsed, 2)}
+    fields.update({k:v for k,v in counts.items() if type(v) is int and v >= 0})
+    print('[Normal Search] ' + datetime.now(THAI_TIME).isoformat(timespec='seconds') + ' '
+          + json.dumps(fields, ensure_ascii=False), flush=True)

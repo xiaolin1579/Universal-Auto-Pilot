@@ -6679,7 +6679,8 @@ async def ensure_site_logged_in(page: uc.Tab, site_cfg: dict) -> bool:
             return False
     site_key = site_cfg['name']
     base_url = site_cfg.get('base_url', '').rstrip('/')
-    target_list = site_cfg.get('target_urls', [])
+    target_list = [target for target in site_cfg.get('target_urls', [])
+                   if not isinstance(target, dict) or target.get('enable', True)]
     
     # 1. การเลือก URL อย่างปลอดภัย (เหมือนเดิม)
     chosen_item = random.choice(target_list) if target_list else ""
@@ -7725,7 +7726,8 @@ async def _extract_bearbit_logic(row, base_url, dl_session, headers, checked_cac
                 if is_valid:
                     # [สำคัญ] ถ้า dl_session คือ BrowserSessionWrapper ให้ดึง content ล่าสุดจาก tab
                     # เพราะอาจมี JS ทำงานต่อหลังจากโหลด HTML แรกมา
-                    content = await dl_session.browser.main_tab.get_content()
+                    if isinstance(dl_session, BrowserSessionWrapper) and getattr(resp, 'from_browser', True):
+                        content = await dl_session.browser.main_tab.get_content()
                     soup = BeautifulSoup(content, 'lxml')
                     # เพิ่มหลังประกาศ soup = BeautifulSoup(content, 'lxml')
                     #print(f"DEBUG: จำนวนลิงก์ <a> ทั้งหมดที่พบ: {len(soup.find_all('a'))}")
@@ -7806,6 +7808,13 @@ async def fetch_scan_torrent(dl_session, tab, details_url, download_url, *,
                 and extract_info_hash(content) is not None)
 
     async def read():
+        if isinstance(dl_session, BrowserSessionWrapper) and dl_session.http_enabled:
+            response = await dl_session.http_read(download_url, kind='torrent', referer=details_url,
+                headers=headers, timeout=min(10, timeout/3))
+            if stopped():
+                return None
+            if response is not None and valid(response.content):
+                return response.content
         if not isinstance(dl_session, BrowserSessionWrapper):
             try:
                 # Leave time for recovery if the HTTP request stalls.
@@ -7822,6 +7831,8 @@ async def fetch_scan_torrent(dl_session, tab, details_url, download_url, *,
 
         if stopped() or tab is None:
             return None
+        if isinstance(dl_session, BrowserSessionWrapper) and dl_session.http_enabled:
+            dl_session.http_counts['fallbacks'] += 1
         content = await download_torrent_smart(tab, details_url, download_url)
         if not stopped() and valid(content):
             return content
@@ -9568,6 +9579,37 @@ def is_cloudflare(soup):
 class BrowserSessionWrapper:
     def __init__(self, browser_instance):
         self.browser = browser_instance
+        self.http_origin = None
+        self.http_enabled = False
+        self.http_failed = set()
+        self.http_counts = {'attempts': 0, 'hits': 0, 'fallbacks': 0}
+
+    def configure_http(self, base_url, enabled=False):
+        self.http_origin = base_url
+        self.http_enabled = enabled is True
+        self.http_failed.clear()
+        self.http_counts = {'attempts': 0, 'hits': 0, 'fallbacks': 0}
+
+    async def http_read(self, url, *, kind, referer=None, headers=None, timeout=5):
+        if not self.http_enabled or kind in self.http_failed:
+            return None
+        self.http_counts['attempts'] += 1
+        try:
+            from scan_http import browser_http_get, authenticated_html, MAX_TORRENT_BYTES, MAX_HTML_BYTES
+            response = await browser_http_get(self.browser.main_tab, self.http_origin, url,
+                referer=referer, headers=headers, timeout=timeout,
+                max_bytes=MAX_TORRENT_BYTES if kind == 'torrent' else MAX_HTML_BYTES,
+                stopped=stop_event.is_set)
+            valid = (isinstance(getattr(response, 'content', None), bytes)
+                     and response.content.startswith(b'd') and extract_info_hash(response.content) is not None
+                     if kind == 'torrent' else authenticated_html(response, url, is_cloudflare))
+            if valid:
+                self.http_counts['hits'] += 1
+                return response
+        except Exception:
+            pass
+        self.http_failed.add(kind)
+        return None
         
     async def get_cookies(self):
         try:
@@ -9580,9 +9622,20 @@ class BrowserSessionWrapper:
             self.content = raw_bytes
             self.text = raw_bytes.decode('utf-8', errors='ignore')
             self.status_code = 200
+            self.from_browser = True
 
 
     async def get(self, url, headers=None, timeout=15):
+        deadline = asyncio.get_running_loop().time() + timeout
+        if self.http_enabled:
+            response = await self.http_read(url, kind='html', headers=headers, timeout=min(5, timeout/2))
+            if response is not None:
+                return response
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0 or stop_event.is_set():
+            return None
+        if self.http_enabled:
+            self.http_counts['fallbacks'] += 1
         tab = self.browser.main_tab
 
         async def add_headers(event):
@@ -9597,7 +9650,7 @@ class BrowserSessionWrapper:
             try:
                 from scan_reads import read_loaded_page
                 content = await read_loaded_page(
-                    tab, url, timeout=timeout, stopped=stop_event.is_set,
+                    tab, url, timeout=remaining, stopped=stop_event.is_set,
                     is_challenge=lambda html: is_cloudflare(BeautifulSoup(html, 'html.parser')),
                 )
             finally:
@@ -11176,6 +11229,9 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
             break
 
         site = site_cfg['name']
+        site_started = asyncio.get_running_loop().time()
+        if isinstance(dl_session, BrowserSessionWrapper):
+            dl_session.configure_http(site_cfg.get('base_url', ''), enabled=False)
 
         current_site_seen_file = get_seen_file(site)
         seen_ids = load_data(current_site_seen_file)
@@ -11190,7 +11246,7 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
             is_browser_healthy = False
             if browser_instance is not None:
                 try:
-                    await browser_instance.update_targets()
+                    await safe_timeout(browser_instance.update_targets(), 5)
                     is_browser_healthy = True
                 except Exception as e:
                     print(
@@ -11204,30 +11260,34 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
 
             if not is_browser_healthy:
                 print(f"🌐 [{site}] Starting new Browser Instance...")
-                browser_instance = await launch_any_browser(site, stealth_args)
-                site_page = await get_blank_page(browser_instance)
+                browser_instance = await safe_timeout(launch_any_browser(site, stealth_args), 60)
+                site_page = await safe_timeout(get_blank_page(browser_instance), 10)
                 dl_session = BrowserSessionWrapper(browser_instance)
                 sync_browser_state()
             elif site_page is None:
-                site_page = await get_blank_page(browser_instance)
+                site_page = await safe_timeout(get_blank_page(browser_instance), 10)
                 dl_session = BrowserSessionWrapper(browser_instance)
                 sync_browser_state()
 
             # -----------------------------------------------------------------
             # 2. SITE LOGIN & COOKIE SYNC
             # -----------------------------------------------------------------
-            login_result = await safe_await(ensure_site_logged_in(site_page, site_cfg), "SiteLogin")
+            login_result = await safe_await(safe_timeout(ensure_site_logged_in(site_page, site_cfg), 120), "SiteLogin")
             
             if login_result is True:
+                if isinstance(dl_session, BrowserSessionWrapper):
+                    dl_session.configure_http(site_cfg.get('base_url', ''),
+                        enabled=not cross_seed_mode and SET.get('normal_http_reads', True) is True)
                 try:
                     if site_page is None:
-                        site_page = await get_blank_page(browser_instance)
+                        site_page = await safe_timeout(get_blank_page(browser_instance), 10)
                     
-                    await asyncio.sleep(1)
+                    if cross_seed_mode:
+                        await asyncio.sleep(1)
                     
                     # Sync Cookies เข้า dl_session
-                    if hasattr(browser_instance, 'cookies'):
-                        all_cookies = await browser_instance.cookies.get_all()
+                    if hasattr(browser_instance, 'cookies') and hasattr(dl_session, 'cookies'):
+                        all_cookies = await safe_timeout(browser_instance.cookies.get_all(), 5)
                         raw_domain = site_cfg.get('base_url', '').split('//')[-1].split('/')[0].split(':')[0]
                         base_domain = raw_domain.lstrip('.')
 
@@ -11294,6 +11354,8 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                 for target_item in target_zones:
                     if stop_event.is_set():
                         break
+                    if isinstance(target_item, dict) and not target_item.get('enable', True):
+                        continue
 
                     search_group = None
                     if cross_seed_mode and isinstance(target_item, dict):
@@ -11377,12 +11439,12 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                     # A. Resolve target URL
                     # ---------------------------------------------------------
                     try:
-                        site_page = await ensure_active_page(
+                        site_page = await safe_timeout(ensure_active_page(
                             browser_instance, site_page, site_cfg
-                        )
+                        ), 5)
 
                         if not site_page:
-                            site_page = await get_blank_page(browser_instance)
+                            site_page = await safe_timeout(get_blank_page(browser_instance), 10)
 
                         if isinstance(target_item, dict):
                             if not target_item.get("enable", True):
@@ -11472,10 +11534,14 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                         page_source = ""
 
                         for attempt in range(2):
-                            await site_page.get(target_url)
-                            await asyncio.sleep(2.5)
-
-                            page_source = await site_page.get_content() or ""
+                            if cross_seed_mode:
+                                await site_page.get(target_url)
+                                await asyncio.sleep(2.5)
+                                page_source = await site_page.get_content() or ""
+                            else:
+                                from scan_reads import read_loaded_page
+                                page_source = await read_loaded_page(site_page, target_url,
+                                    timeout=20, stopped=stop_event.is_set) or ""
                             soup = BeautifulSoup(page_source, "html.parser")
 
                             if not page_source.strip():
@@ -11654,6 +11720,7 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                         rows = torrentdd_cross_seed.search_rows(soup)
                     if str(site).strip().casefold() == 'unlimitz':
                         rows = unlimitz_cross_seed.search_rows(soup)
+                    row_nodes = set()
                     for a in ([] if str(site).strip().casefold() in {'torrentdd', 'unlimitz'} else all_details):
                         if stop_event.is_set(): 
                             break
@@ -11661,14 +11728,16 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                         if not link_title or (not cross_seed_input and len(link_title) <= 5):
                             continue
                         parent_tr = a.find_parent("tr")
-                        if parent_tr and parent_tr not in rows:
+                        if parent_tr and id(parent_tr) not in row_nodes:
                             row_raw_text = parent_tr.get_text().lower()
                             user_stat_keywords = ['ratio:', 'bonus:', 'upload:', 'download:', 'อัพโหลด:', 'ดาวน์โหลด:']
                         
                             if any(key in row_raw_text for key in user_stat_keywords):
                                 continue
                             rows.append(parent_tr)
+                            row_nodes.add(id(parent_tr))
 
+                    normal_row_ids = set()
                     if cross_seed_mode:
                         print(f"🔎 [Cross-Seed Parse Debug] [{site}] candidate_rows={len(rows)}")
                     for row in rows:
@@ -11686,10 +11755,13 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                             if not cross_seed_mode:
                                 from scan_reads import known_row_id
                                 prior_id = known_row_id(row, base_url)
-                                if prior_id is not None and prior_id in seen_ids:
-                                    count_skip += 1
-                                    continue
-                            data = await extract_torrent_data(row, base_url, dl_session, extract_headers)
+                                if prior_id is not None:
+                                    if prior_id in seen_ids or prior_id in normal_row_ids:
+                                        count_skip += 1
+                                        continue
+                                    normal_row_ids.add(prior_id)
+                            defer_details = not cross_seed_mode and site.upper() == 'BEARBIT'
+                            data = await extract_torrent_data(row, base_url, None if defer_details else dl_session, extract_headers)
                             if cross_seed_mode:
                                 is_dict = isinstance(data, dict)
                                 extracted_id = bool(is_dict and data.get('id'))
@@ -11710,7 +11782,7 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                             download_url = data['download_url']
                             details_url = data['details_url']
 
-                            if not download_url:
+                            if not download_url and not defer_details:
                                 with open(f"debug_failed_{t_id}.html", "w", encoding="utf-8") as f:
                                     f.write(page_source)
                                 print(f" ⚠️ [{t_id}] ข้าม: ไม่พบลิงก์ดาวน์โหลด")
@@ -11915,11 +11987,6 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                             min_free_req = SET.get('MIN_FREE_PERCENT', 0)      
                             site_name = site.lower()
                                         
-                            if details_url and dl_session:
-                                if await check_pending_status(dl_session, details_url):
-                                    print(f" ⏳ ข้าม: ไฟล์นี้ยังอยู่ในสถานะ (รอการอนุมัติ) -> {details_url}")
-                                    count_skip += 1
-                                    continue
 
                             if not freeload_enable:
                                 is_free_to_go = True
@@ -11952,6 +12019,19 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
 
                             if not is_free_to_go:
                                 continue
+
+                            if not download_url and defer_details:
+                                resolved = await extract_torrent_data(row, base_url, dl_session, extract_headers)
+                                if (not isinstance(resolved, dict) or str(resolved.get('id')) != t_id
+                                        or resolved.get('details_url') != details_url or not resolved.get('download_url')):
+                                    count_skip += 1
+                                    continue
+                                download_url = resolved['download_url']
+                            if details_url and dl_session:
+                                if await check_pending_status(dl_session, details_url):
+                                    print(f" ⏳ ข้าม: ไฟล์นี้ยังอยู่ในสถานะ (รอการอนุมัติ) -> {details_url}")
+                                    count_skip += 1
+                                    continue
 
                             # -------------------------------------------------
                             # 5. SMART DOWNLOAD & NODE ALLOCATION LOGIC
@@ -12036,7 +12116,7 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                                         continue
 
                                     try:
-                                        exists = exists_method(t_hash)
+                                        exists = await asyncio.to_thread(exists_method, t_hash)
                                     except Exception as check_error:
                                         exists = None
                                         print(
@@ -12421,6 +12501,12 @@ async def scrape_site_search_nodriver(CFG, SET, active_nodes, stop_event, stealt
                 traceback.print_exc()
 
         finally:
+            if not cross_seed_mode:
+                from scan_reads import log_scan
+                metrics = dl_session.http_counts if isinstance(dl_session, BrowserSessionWrapper) else {}
+                log_scan(site, 'site', asyncio.get_running_loop().time()-site_started,
+                         http_attempts=metrics.get('attempts', 0), http_hits=metrics.get('hits', 0),
+                         http_fallbacks=metrics.get('fallbacks', 0))
             # บันทึกข้อมูลประวัติ Seen IDs & Hashes ประจำเว็บ
             if 'data_saved' in locals() and data_saved:
                 try:
