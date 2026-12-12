@@ -417,25 +417,32 @@ class MappingStore:
             return result
         return self.update(apply)
 
-    def record_required_snapshot(self, site, kind, required_ids, ttl_seconds=900, clear_ids=None):
+    def record_required_snapshot(self, site, kind, required_ids, ttl_seconds=900, clear_ids=None,
+                                 completed_ids=None):
         """Persist a full snapshot, or clear only explicit listings on a scoped page."""
         if kind not in KINDS or ttl_seconds <= 0:
             raise ValueError('Invalid obligation snapshot')
         site = str(site).upper(); ids = {str(tid) for tid in required_ids}
         clear = None if clear_ids is None else {str(tid) for tid in clear_ids}
+        completed = {str(tid) for tid in completed_ids or ()}
         if any(not tid.isdigit() for tid in ids):
             raise ValueError('Invalid required listing identity')
         if clear is not None and (site != 'BEARBIT' or kind != 'hr' or ids & clear
                                   or any(not tid.isdigit() for tid in clear)):
             raise ValueError('Invalid scoped H&R observation')
+        if completed_ids is not None and (kind != 'quest_seed' or ids & completed
+                                          or any(not tid.isdigit() for tid in completed)):
+            raise ValueError('Invalid completed Seed Quest listing')
         now = utcnow()
         def apply(data):
             proof = {'checked_at': stamp(now), 'expires_at': stamp(now + timedelta(seconds=ttl_seconds)),
                      'verification_method': 'authenticated_complete_site_page', 'status': 'ok'}
             if clear is not None:
                 proof.update(verification_method='authenticated_scoped_site_page', scope_ids=sorted(ids | clear))
+            if completed_ids is not None:
+                proof['completed_count'] = len(completed)
             data['site_sync'].setdefault(site, {})[kind] = proof
-            for tid in ids | (clear or set()):
+            for tid in ids | (clear or set()) | completed:
                 data['site_records'].setdefault(site + ':' + tid,
                     {'site': site, 'torrent_id': tid, 'infohash': None, 'legacy_state': {}, 'obligations': {}})
             field = 'hr' if kind == 'hr' else 'seed_quest'
@@ -445,7 +452,21 @@ class MappingStore:
                 required = record['torrent_id'] in ids
                 was_required = record['obligations'].get(kind, {}).get('status') == 'required'
                 record['obligations'][kind] = {**proof, 'status': 'required' if required else 'clear'}
-                record['legacy_state'][field] = required
+                legacy = record['legacy_state']
+                legacy[field] = required
+                if kind == 'quest_seed':
+                    if required:
+                        legacy['seed_state'] = 'required'
+                        legacy['seed_quest_status'] = 'required'
+                    elif was_required or record['torrent_id'] in completed:
+                        legacy['seed_state'] = 'completed'
+                        legacy['seed_quest_status'] = 'completed'
+                        if was_required:
+                            legacy['seed_quest_completed_at'] = stamp(now)
+                            if (legacy.get('status') == 'PROTECTED' and not legacy.get('hr')
+                                    and record['obligations'].get('hr', {}).get('status') != 'required'
+                                    and not record.get('manual_hold')):
+                                legacy['status'] = 'COMPLETED'
                 if clear is not None and not required:
                     record['obligations'][kind]['reason'] = 'vip_exempt'
                     record['legacy_state']['hr_status'] = 'vip_exempt'
@@ -460,15 +481,21 @@ class MappingStore:
 
     def bind_obligation_listing(self, site, torrent_id, target):
         """Bind a hash read from this exact authenticated listing's metainfo."""
-        target = infohash(target)
-        if not target: raise ValueError('Invalid obligation listing hash')
-        key = str(site).upper() + ':' + str(torrent_id)
+        self.bind_obligation_listings(site, {torrent_id: target})
+
+    def bind_obligation_listings(self, site, listings):
+        prefix = str(site).upper() + ':'
+        bindings = {prefix + str(tid): infohash(target) for tid, target in listings.items()}
+        if None in bindings.values():
+            raise ValueError('Invalid obligation listing hash')
+
         def apply(data):
-            record = data['site_records'][key]
-            if record.get('infohash') not in (None, target):
-                raise ValueError('Obligation listing hash conflicts with verified mapping')
-            record['infohash'] = target
-            record['legacy_state']['hash'] = target
+            for key, target in bindings.items():
+                record = data['site_records'][key]
+                if record.get('infohash') not in (None, target):
+                    raise ValueError('Obligation listing hash conflicts with verified mapping')
+                record['infohash'] = target
+                record['legacy_state']['hash'] = target
         self.update(apply)
 
     def finalize_required_snapshot(self, site, kind):
@@ -662,6 +689,8 @@ class MappingStore:
                         and isinstance(hashes, list) and all(infohash(h) == h for h in hashes)):
                     if target in hashes: return 'PROTECTED'
                     continue
+                if kind == 'quest_seed':
+                    return 'UNKNOWN'
                 if not linked:
                     return 'UNKNOWN'
                 if any(r['obligations'].get(kind, {}).get('status') != 'clear' or

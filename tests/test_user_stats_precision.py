@@ -73,7 +73,7 @@ class ProfileCollectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_collector_and_snapshot_keep_profile_precision(self):
         header = '<a href="userdetails.php?id=1">example</a>'
         page = SimpleNamespace(url='https://bearbit.org/index.php', get=AsyncMock(),
-            get_content=AsyncMock(side_effect=[header, header, PROFILE]))
+            get_content=AsyncMock(side_effect=[header, PROFILE]))
         context = app.BotContext([], None, set(), set(), {})
         with contextlib.ExitStack() as stack:
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))

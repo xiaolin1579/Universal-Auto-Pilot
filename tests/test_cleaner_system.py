@@ -363,6 +363,65 @@ class SnapshotSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['hr']['status'],'failed')
         self.assertEqual(self.store.protection_status(A,['BEARBIT']),'UNKNOWN')
 
+    async def test_quest_does_not_release_an_id_required_on_another_page_or_in_an_ambiguous_chip(self):
+        self.store.record_required_snapshot('BEARBIT', 'hr', [])
+        self.store.finalize_required_snapshot('BEARBIT', 'hr')
+        self.store.save_site_view('BEARBIT', {'1': {'hash': A}, '2': {'hash': B}})
+        first = AUTH + ('<ul class="bbx-qlist">'
+            '<li><a href="details.php?id=1">one</a><span class="bbx-chip">ครบแล้ว</span></li>'
+            '<li><a href="details.php?id=2">two</a><span class="bbx-chip">ยังไม่ครบแล้ว</span></li>'
+            '</ul><a href="?page=2" rel="next">Next</a>')
+        second = AUTH + ('<ul class="bbx-qlist">'
+            '<li><a href="details.php?id=1">one</a><span class="bbx-chip">พัก</span></li>'
+            '<li><a href="details.php?id=3">three</a><span class="bbx-chip">ครบแล้ว</span></li></ul>')
+        adapter = SimpleNamespace(site='BEARBIT', origin=ORIGIN, open=AsyncMock(
+            side_effect=lambda url: (second if '?page=2' in url else first, url)),
+            download_listing=AsyncMock())
+        result = await sync_site(self.application(), adapter, kinds=('quest_seed',))
+        self.assertEqual(result['quest_seed']['required'], 2)
+        self.assertEqual(result['quest_seed']['completed'], 1)
+        self.assertEqual(self.store.protection_status(A, ['BEARBIT']), 'PROTECTED')
+        self.assertEqual(self.store.protection_status(B, ['BEARBIT']), 'PROTECTED')
+        adapter.download_listing.assert_not_awaited()
+
+    async def test_quest_wrong_pagination_identity_keeps_previous_required_tasks(self):
+        self.store.record_required_snapshot('BEARBIT', 'quest_seed', ['1'])
+        self.store.bind_obligation_listing('BEARBIT', '1', A)
+        first = QUEST_EMPTY + '<a href="?page=2">Next</a>'
+        adapter = SimpleNamespace(site='BEARBIT', origin=ORIGIN,
+            open=AsyncMock(return_value=(first, ORIGIN + '/mybonus.php')))
+        result = await sync_site(self.application(), adapter, kinds=('quest_seed',))
+        self.assertEqual(result['quest_seed']['status'], 'failed')
+        self.assertEqual(self.store.protection_status(A, ['BEARBIT']), 'PROTECTED')
+
+    async def test_quest_hash_failure_keeps_other_verified_bindings_and_blocks_removal(self):
+        self.store.record_required_snapshot('BEARBIT', 'hr', [])
+        self.store.finalize_required_snapshot('BEARBIT', 'hr')
+        self.store.save_site_view('BEARBIT', {'3': {'hash': A}})
+        html = AUTH + '<ul class="bbx-qlist">' + ''.join(
+            f'<li><a href="details.php?id={tid}">item</a></li>' for tid in (1, 2)) + '</ul>'
+        content = bencode({b'info': {b'name': b'file', b'length': 1, b'piece length': 1, b'pieces': b'x'*20}})
+        adapter = SimpleNamespace(site='BEARBIT', origin=ORIGIN,
+            open=AsyncMock(return_value=(html, ORIGIN + '/mybonus.php')),
+            download_listing=AsyncMock(side_effect=[TimeoutError(), content]))
+        result = await sync_site(self.application(), adapter, kinds=('quest_seed',))
+        self.assertEqual(result['quest_seed']['status'], 'unresolved_hashes')
+        self.assertEqual(result['quest_seed']['unresolved'], 1)
+        self.assertEqual(self.store.read()['site_records']['BEARBIT:2']['infohash'], _extract_torrent_info_hash(content))
+        self.assertEqual(self.store.protection_status(A, ['BEARBIT']), 'UNKNOWN')
+
+    async def test_quest_stats_reuses_fresh_cleaner_snapshot_without_opening_browser(self):
+        self.store.record_required_snapshot('BEARBIT', 'quest_seed', ['1'], 900, None, ['2'])
+        self.store.bind_obligation_listing('BEARBIT', '1', A)
+        self.store.finalize_required_snapshot('BEARBIT', 'quest_seed')
+        notify = AsyncMock()
+        with patch.object(app, '_mapping_store', return_value=self.store), \
+                patch.object(app, 'send_notify', notify), patch('upload_sites.BrowserSite') as browser:
+            await app.sync_seed_quest_with_web('BEARBIT', None, ORIGIN, None)
+        browser.assert_not_called()
+        self.assertIn('ยังต้อง seed 1 งาน', notify.await_args.args[0])
+        self.assertIn('ครบแล้วตามหน้าเว็บ 1 งาน', notify.await_args.args[0])
+
     async def test_worker_thread_notification_is_scheduled_on_the_event_loop(self):
         cleaner=app.NodeCleaner(SimpleNamespace(name='fake'),{'enable':True},{'enable':True})
         notify=AsyncMock()

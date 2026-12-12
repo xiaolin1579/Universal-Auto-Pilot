@@ -7307,15 +7307,15 @@ async def get_site_stats(page: uc.Tab, site_cfg: dict, ctx: BotContext) -> str:
                 if 'clear_bearbit_notifications' in globals():
                     await clear_bearbit_notifications(page, base_url, site_name=site)
                 
-                # 🛡️ [เพิ่มใหม่] Sync H&R สดๆ จากหน้าเว็บเข้า DB ทุกครั้งที่เช็คสถิติ
-                # หมายเหตุ: ใน nodriver 'page' คือ tab ซึ่งเราสามารถส่งเป็น context หรือใช้ session 
-                # แต่เนื่องจากเราใช้ nodriver อยู่แล้ว เราสามารถดึง source ผ่าน page ได้
-                hr_html = await page.get_content()
                 await sync_hr_with_web(site_key=site, page=page, base_url=base_url, ctx=ctx)
-                await sync_seed_quest_with_web(site_key=site, page=page, base_url=base_url, ctx=ctx)
 
             except Exception as sub_err:
                 print(f"⚠️ [{site}] ระบบย่อยขัดข้อง: {sub_err}")
+
+            try:
+                await sync_seed_quest_with_web(site_key=site, page=page, base_url=base_url, ctx=ctx)
+            except Exception as exc:
+                print(f"⚠️ [{site}] Seed Quest sync failed: {type(exc).__name__}")
 
             try:
                 # 🛡️ ระบบ Auto-Vote
@@ -8342,187 +8342,41 @@ async def sync_hr_with_web(site_key, page, base_url, ctx):
     print(f"📧 [{site_key}] สรุปผลเรียบร้อย: {stats}")
 
 async def sync_seed_quest_with_web(site_key, page, base_url, ctx):
-    print(f"🔄 [{site_key}] Sync Seed Quest into shared mapping...")
-    await _record_obligation_failure(site_key, "quest_seed")
-    await page.get(f"{base_url.rstrip('/')}/mybonus.php")
-    await asyncio.sleep(2)
-    
-    # ดึง Content ล่าสุดหลังจากกาง details แล้ว
-    try:
-        content = await page.get_content()
-        current_url = await _obligation_page_url(page)
-    except Exception:
-        await _record_obligation_failure(site_key, "quest_seed")
-        raise
-    if not _obligation_page_valid("quest_seed", content, current_url, base_url):
-        await _record_obligation_failure(site_key, "quest_seed")
-        print(f"🛡️ [{site_key}] Unverified quest_seed page; protection retained")
+    """Report Quest status using the same evidence that Cleaner uses."""
+    from cleaner_obligations import sync_site
+    from torrent_store import fresh
+    from upload_sites import BrowserSite, trusted_url
+
+    if site_key != 'BEARBIT' or stop_event.is_set():
         return
-    
-    # 🛑 ตรวจจับหน้ากำลังอัพเดทข้อมูล
-    if "ระบบกำลัง อัพเดทข้อมูล" in content or "กรุณารอสักครู่" in content:
-        print(f"⚠️ [{site_key}] เว็บกำลังอยู่ในระหว่างอัพเดทข้อมูล ข้ามการ Sync รอบนี้ไปก่อน")
-        await send_notify(f"⚠️ <b>SEED QUEST SYNC: {site_key}</b>\nเว็บกำลังอยู่ในระหว่างอัพเดทข้อมูล กรุณารอสักครู่...")
-        await _record_obligation_failure(site_key, "quest_seed")
-        return
+    trusted_url(site_key, base_url)
 
-    soup = BeautifulSoup(content, 'lxml')
-    db = await async_load_db(site_key)
-    db.scope = "quest_seed"
+    def read_proof():
+        return _mapping_store().read()['site_sync'].get(site_key, {}).get('quest_seed', {})
 
-    stats = {"total": 0, "scanned": 0, "active": 0, "inactive": 0}
-    current_ids_on_web = []
-
-    # ค้นหา <ul class='bbx-qlist'> ทุกตัวในหน้าเว็บ
-    quest_lists = soup.find_all('ul', class_='bbx-qlist')
-    print(f"📌 [{site_key}] พบกล่องรายการ Quest ทั้งหมด: {len(quest_lists)} บล็อก")
-
-    torrent_links = []
-    for q_list in quest_lists:
-        for li in q_list.find_all('li'):
-            link = li.find('a', href=re.compile(r'details\.php\?id=\d+'))
-            if link and link not in torrent_links:
-                # เก็บทั้ง element ของ link และ text สถานะจาก bbx-chip ใน li เดียวกัน
-                chip = li.find('span', class_='bbx-chip')
-                chip_text = chip.get_text(strip=True) if chip else ""
-                torrent_links.append((link, chip_text))
-        
-    print(f"📌 [{site_key}] ตรวจพบลิงก์ Quest รวมทุกบล็อก: {len(torrent_links)} รายการ")
-    
-    for link, chip_text in torrent_links:
-        href = link['href']
-        match_id = re.search(r'id=(\d+)', href)
-        if not match_id:
-            continue
-            
-        torrent_id = match_id.group(1)
-        if torrent_id in current_ids_on_web:
-            continue
-            
-        current_ids_on_web.append(torrent_id)
-        stats["total"] += 1
-        
-        if torrent_id not in db:
-            db[torrent_id] = {
-                "status": "PROTECTED", 
-                "hash": "UNKNOWN",
-                "seed_quest": True,
-                "hr": False,
-                "seed_state": "inactive",
-                "seed_quest_status": "",
-                "seed_quest_added_at": get_now().strftime("%Y-%m-%d %H:%M")
-            }
-        
-        tid_info = db[torrent_id]
-        
-        # วิเคราะห์สถานะจาก chip_text ที่ดึงมา
-        tid_info["seed_quest_status"] = chip_text
-        if "ครบแล้ว" in chip_text:
-            tid_info["seed_state"] = "completed"
-            tid_info["seed_quest"] = False
-            # ถ้าเควสเสร็จแล้ว ไม่ล็อก PROTECTED (ปล่อยให้เป็น NORMAL หรือสถานะเดิม)
-            if tid_info.get("status") == "PROTECTED":
-                tid_info["status"] = "NORMAL" if not tid_info.get("hr") else "PROTECTED"
-            print(f"✅ [{site_key}] Seed Quest Completed: ID {torrent_id} [{tid_info['seed_state'].upper()}] ({chip_text}) - {link.get_text().strip()}")
-        else:
-            tid_info["seed_quest"] = True
-            tid_info["status"] = "PROTECTED"
-            
-            if "กำลังนับ" in chip_text:
-                tid_info["seed_state"] = "active"
-            elif "พัก" in chip_text:
-                tid_info["seed_state"] = "pause"
-            else:
-                tid_info["seed_state"] = "inactive"
-
-            print(f"🔒 [{site_key}] Seed Quest Locked: ID {torrent_id} [{tid_info['seed_state'].upper()}] ({chip_text}) - {link.get_text().strip()}")
-
-        if tid_info.get("hash") == "UNKNOWN":
-            stats["scanned"] += 1
-            new_tab = await page.browser.get("about:blank", new_tab=True)
-            try:
-                details_url = f"{base_url.rstrip('/')}/details.php?id={torrent_id}"
-                meta = await get_torrent_details_full(new_tab, base_url, details_url, torrent_id)
-                if meta.get('hash') and meta['hash'] != "UNKNOWN":
-                    tid_info["hash"] = meta['hash'].lower()
-            except Exception as e:
-                print(f"❌ [{site_key}] Error ดึง Hash ID {torrent_id}: {e}")
-            finally:
-                if new_tab: 
-                    await new_tab.close()
-
-        hash_val = tid_info.get("hash")
-        is_box_active = False
-
-        box_check_failed = (
-            not hash_val
-            or hash_val == "UNKNOWN"
-            or not bool(ctx.active_nodes)
-        )
-
-        if not box_check_failed:
-            for node_obj, _ in ctx.active_nodes:
-                exists_method = getattr(
-                    node_obj, "is_torrent_exists", None
-                )
-
-                if not callable(exists_method):
-                    box_check_failed = True
-                    continue
-
-                try:
-                    exists = exists_method(hash_val)
-                except Exception as check_error:
-                    exists = None
-                    print(
-                        f"⚠️ [Seed Quest] "
-                        f"[{getattr(node_obj, 'name', 'Unknown')}] "
-                        f"{check_error}"
-                    )
-
-                if exists is None or type(exists) is not bool:
-                    box_check_failed = True
-                    print(
-                        f"⚠️ [Seed Quest] "
-                        f"[{getattr(node_obj, 'name', 'Unknown')}] "
-                        "ตรวจสอบ Hash ไม่สำเร็จ"
-                    )
-                    continue
-
-                if exists is True:
-                    is_box_active = True
-                    break
-
-        if box_check_failed and not is_box_active:
-            stats.setdefault("unverified", 0)
-            stats["unverified"] += 1
-
-            print(
-                f"⚠️ [Seed Quest] ID={torrent_id} "
-                "ไม่สามารถยืนยันสถานะ Node ได้ "
-                "ไม่นับเป็น Inactive"
-            )
-
-            await async_save_db(site_key, db)
-            continue
-
-        if is_box_active:
-            stats["active"] += 1
-        else:
-            stats["inactive"] += 1
-
-        await async_save_db(site_key, db)
+    proof = await asyncio.to_thread(read_proof)
+    if (proof.get('status') == 'ok' and fresh(proof) and 'completed_count' in proof
+            and proof.get('verification_method') == 'authenticated_complete_site_page_hashes'):
+        result = {'status': 'ok', 'required': len(proof.get('required_ids', [])),
+                  'completed': proof['completed_count']}
     else:
-        print(f"✨ [{site_key}] ไม่พบการแสดงผล Seed Quest ในหน้า mybonus.php")
+        adapter = BrowserSite(site_key, page)
+        observed = await sync_site(sys.modules[__name__], adapter, kinds=('quest_seed',))
+        result = observed.get('quest_seed')
 
-    completed_count = await perform_quest_cleanup(site_key, db, current_ids_on_web)
-    
-    await async_save_db(site_key, db)
-    await _record_obligation_observation(site_key, "quest_seed", current_ids_on_web)
+    if result is None or stop_event.is_set():
+        return
+    summary = ['🎯 <b>Seed Quest · BEARBIT</b>']
+    if result['status'] == 'failed':
+        summary.append('ตรวจหน้าเควสต์ไม่สำเร็จ ระบบยังคงการป้องกันไว้')
+    else:
+        summary.append(f"🔒 ยังต้อง seed {result['required']} งาน")
+        if 'completed' in result:
+            summary.append(f"✅ ครบแล้วตามหน้าเว็บ {result['completed']} งาน")
+        if result['status'] == 'unresolved_hashes':
+            summary.append(f"⚠️ ยังยืนยัน hash ไม่ครบ {result['unresolved']} งาน")
+    await send_notify('\n'.join(summary))
 
-    summary_msg = f"🎯 <b>SEED QUEST SYNC: {site_key}</b>\n📋 Total Active: `{stats['total']}`\n🟢 Active Box: `{stats['active']}`\n🔴 Inactive Box: `{stats['inactive']}`\n⚪ Unverified Box: `{stats.get('unverified', 0)}`\n🔍 Scanned Hash: `{stats['scanned']}`\n✅ Completed Cleaned: `{completed_count}`"
-    await send_notify(summary_msg)
-    print(f"📧 [{site_key}] สรุปผล Seed Quest เรียบร้อย: {stats}")
 
 def extract_hr_status(row):
     """
@@ -8570,31 +8424,6 @@ async def perform_hr_cleanup(site_key, db, current_hr_ids):
                 updated = True
                 stats_completed += 1
                 print(f"✅ [{site_key}] ID {tid}: หลุดจาก H&R แล้ว บันทึกสถานะเรียบร้อย")
-
-    if updated:
-        await async_save_db(site_key, db)
-        NodeCleaner.clear_cache()
-    return stats_completed
-
-async def perform_quest_cleanup(site_key, db, current_quest_ids):
-    """เคลียร์เฉพาะรายการที่หลุดจากหน้า Seed Quest บนเว็บ"""
-    updated = False
-    stats_completed = 0
-    
-    for tid, info in db.items():
-        # พิจารณาเฉพาะรายการที่เป็น Seed Quest และยังไม่ COMPLETED
-        if info.get("seed_quest") and info.get("status") != "COMPLETED":
-            if tid not in current_quest_ids:
-                info["seed_quest"] = False
-                # ถ้าไม่ได้ติด H&R อยู่ด้วย ถึงจะเปลี่ยนเป็น COMPLETED
-                if not info.get("hr"):
-                    info["status"] = "COMPLETED"
-                    info["hr_completed_at"] = get_now().strftime("%Y-%m-%d %H:%M")
-                
-                info["seed_quest_completed_at"] = get_now().strftime("%Y-%m-%d %H:%M")
-                updated = True
-                stats_completed += 1
-                print(f"✅ [{site_key}] ID {tid}: จบเควสต์ Seed Quest แล้ว บันทึกสถานะเรียบร้อย")
 
     if updated:
         await async_save_db(site_key, db)

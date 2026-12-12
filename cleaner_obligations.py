@@ -7,16 +7,19 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from urllib.parse import urljoin, urlsplit, parse_qs
 
 from bs4 import BeautifulSoup
 
 from auto_upload import UploadBlocked
 from torrent_metainfo import _extract_torrent_info_hash
-from torrent_store import KINDS, fresh
-from upload_sites import authenticated, listing_identity, trusted_url, SITES
+from torrent_store import KINDS, fresh, utcnow
+from upload_sites import authenticated, listing_identity, navigation_query, trusted_url
 
 PATHS = {'hr': '/myhr.php', 'quest_seed': '/mybonus.php'}
+QUEST_SYNC_SECONDS = 75
+MIN_CLEANER_PROOF_LIFETIME = timedelta(minutes=5)
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,7 @@ class ObligationPage:
     required: frozenset
     pages: frozenset
     exempt: frozenset | None = None
+    completed: frozenset = frozenset()
 
 
 def _hr_tables(soup):
@@ -66,9 +70,10 @@ def parse_obligation_page(site, kind, html, current):
         raise UploadBlocked('Obligation page identity changed')
     soup = BeautifulSoup(html, 'html.parser')
     authenticated(soup, site, current)
-    if any(text in soup.get_text(' ', strip=True) for text in ('ระบบกำลัง อัพเดทข้อมูล', 'กรุณารอสักครู่')):
+    page_text = soup.get_text(' ', strip=True)
+    if any(text in page_text for text in ('ระบบกำลัง อัพเดทข้อมูล', 'กรุณารอสักครู่')):
         raise UploadBlocked('Obligation page is not ready')
-    ids = set(); exempt_ids = None
+    ids = set(); exempt_ids = None; completed = set()
     if kind == 'hr':
         containers, exempt_ids = _hr_tables(soup)
         empty = soup.select_one('td.empty') is not None
@@ -96,9 +101,12 @@ def parse_obligation_page(site, kind, html, current):
                 raise UploadBlocked('VIP exemption row is unverified')
             exempt_ids.update(row_ids)
             continue
-        chip = row.select_one('span.bbx-chip') if kind == 'quest_seed' else None
-        if not (chip and 'ครบแล้ว' in chip.get_text(' ', strip=True)):
-            ids.update(row_ids)
+        if kind == 'quest_seed':
+            chips = {chip.get_text(' ', strip=True) for chip in row.select('span.bbx-chip')}
+            if chips == {'ครบแล้ว'}:
+                completed.update(row_ids)
+                continue
+        ids.update(row_ids)
     if exempt_ids is not None and ids & exempt_ids:
         raise UploadBlocked('Conflicting VIP exemption identity')
     if kind == 'hr' and not ids and not empty and exempt_ids is None:
@@ -107,14 +115,18 @@ def parse_obligation_page(site, kind, html, current):
     for a in soup.select('a[href]'):
         url = urljoin(current, a['href']); parsed = urlsplit(url)
         if parsed.path != PATHS[kind]: continue
-        query = parse_qs(parsed.query)
-        if any(k in query for k in ('page', 'p', 'offset')):
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        paged = any(k in query for k in ('page', 'p', 'offset'))
+        if kind == 'quest_seed' and 'next' in a.get('rel', []) and not paged:
+            raise UploadBlocked('Seed Quest next page is unverified')
+        if paged:
             trusted_url(site, url)
             if not set(query) <= {'page', 'p', 'offset'} or any(len(v) != 1 or not v[0].isdigit() for v in query.values()):
                 raise UploadBlocked('Obligation pagination is unverified')
             pages.add(url)
     return ObligationPage(frozenset(ids), frozenset(pages),
-                          None if exempt_ids is None else frozenset(exempt_ids))
+                          None if exempt_ids is None else frozenset(exempt_ids),
+                          frozenset(completed - ids))
 
 
 def parse_snapshot(site, kind, html, current):
@@ -122,26 +134,43 @@ def parse_snapshot(site, kind, html, current):
     return set(page.required), set(page.pages)
 
 
-async def sync_site(app, adapter, max_pages=20, max_resolve=30):
+async def sync_site(app, adapter, max_pages=20, max_resolve=30, *, kinds=KINDS):
     site = adapter.site
     result = {}
     def stopping():
         stop = getattr(app, 'stop_event', None)
         return stop is not None and stop.is_set()
-    for kind, path in PATHS.items():
+    for kind in kinds:
         if stopping(): return result
+        path = PATHS[kind]
+        quest = kind == 'quest_seed'
+        deadline = asyncio.get_running_loop().time() + QUEST_SYNC_SECONDS
+
+        async def read(callback, url, timeout):
+            if not quest:
+                return await callback(url)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise TimeoutError('Seed Quest read budget exhausted')
+            return await asyncio.wait_for(callback(url), min(timeout, remaining))
+
         await app._store_call('record_failure', site, kind)
+        stage = 'read_pages'
         try:
             if site != 'BEARBIT':
                 raise UploadBlocked('No verified obligation page adapter for this site')
             pending = [adapter.origin + path]; visited = set(); required = set(); exempt = None
+            completed = set()
             while pending:
                 if stopping(): raise UploadBlocked('Obligation read interrupted by shutdown')
                 if len(visited) >= max_pages:
                     raise UploadBlocked('Obligation pagination exceeds the read limit')
                 url = pending.pop(0)
                 if url in visited: continue
-                html, current = await adapter.open(url)
+                html, current = await read(adapter.open, url, 25)
+                if (urlsplit(current).path != urlsplit(url).path
+                        or navigation_query(current) != navigation_query(url)):
+                    raise UploadBlocked('Obligation pagination identity changed')
                 page = parse_obligation_page(site, kind, html, current)
                 if visited and (exempt is None) != (page.exempt is None):
                     raise UploadBlocked('Obligation page scope changed during pagination')
@@ -149,27 +178,55 @@ async def sync_site(app, adapter, max_pages=20, max_resolve=30):
                     if exempt is None: exempt = set()
                     exempt.update(page.exempt)
                 visited.add(url); required.update(page.required)
+                completed.update(page.completed)
                 pending.extend(sorted(page.pages - visited - set(pending)))
-            if exempt is None:
+            stage = 'record_snapshot'
+            completed.difference_update(required)
+            if quest:
+                await app._store_call('record_required_snapshot', site, kind, required, 900, None, completed)
+            elif exempt is None:
                 await app._store_call('record_required_snapshot', site, kind, required)
             else:
                 await app._store_call('record_required_snapshot', site, kind, required, 900, exempt)
             data = await asyncio.to_thread(app._mapping_store().read)
             unresolved = [tid for tid in sorted(required)
                           if not data['site_records'][site + ':' + tid].get('infohash')]
+            del data
+            stage = 'resolve_hashes'
+            resolved = {}
             for tid in unresolved[:max_resolve]:
                 if stopping(): raise UploadBlocked('Obligation read interrupted by shutdown')
-                content = await adapter.download_listing(adapter.origin + '/details.php?id=' + tid)
-                await app._store_call('bind_obligation_listing', site, tid, _extract_torrent_info_hash(content))
+                if quest and asyncio.get_running_loop().time() >= deadline:
+                    break
+                try:
+                    content = await read(adapter.download_listing, adapter.origin + '/details.php?id=' + tid, 20)
+                    digest = _extract_torrent_info_hash(content)
+                    if not digest:
+                        raise UploadBlocked('Invalid obligation metainfo')
+                except Exception:
+                    if not quest:
+                        raise
+                    continue
+                if quest:
+                    resolved[tid] = digest
+                else:
+                    await app._store_call('bind_obligation_listing', site, tid, digest)
+            if stopping(): raise UploadBlocked('Obligation read interrupted by shutdown')
+            if resolved:
+                await app._store_call('bind_obligation_listings', site, resolved)
             complete = await app._store_call('finalize_required_snapshot', site, kind)
             result[kind] = {'status': 'ok' if complete else 'unresolved_hashes',
                             'required': len(required), 'pages': len(visited)}
             if exempt is not None:
                 result[kind].update(exempt=len(exempt), scope='explicit_listings')
+            if quest:
+                result[kind].update(completed=len(completed), resolved=len(resolved),
+                                    unresolved=len(unresolved) - len(resolved))
         except Exception as exc:
             await app._store_call('record_failure', site, kind)
-            result[kind] = {'status': 'failed', 'error_type': type(exc).__name__}
-        print(f'[Cleaner Sync] site={site} kind={kind} status={result[kind]["status"]}', flush=True)
+            result[kind] = {'status': 'failed', 'stage': stage, 'error_type': type(exc).__name__}
+        details = ' '.join(f'{key}={value}' for key, value in result[kind].items())
+        print(f'[Cleaner Sync] site={site} kind={kind} {details}', flush=True)
     return result
 
 
@@ -192,8 +249,12 @@ async def refresh_before_cleaner(app, *, session=None):
     if 'BEARBIT' not in configs:
         return result
     proofs = data['site_sync'].get('BEARBIT', {})
-    if all(proofs.get(k, {}).get('status') == 'ok' and fresh(proofs[k])
-           and proofs[k].get('verification_method') == 'authenticated_complete_site_page_hashes' for k in KINDS):
+    required_until = utcnow() + MIN_CLEANER_PROOF_LIFETIME
+    needs = tuple(k for k in KINDS if not (
+        proofs.get(k, {}).get('status') == 'ok' and fresh(proofs[k], required_until)
+        and (k != 'quest_seed' or 'completed_count' in proofs[k])
+        and proofs[k].get('verification_method') == 'authenticated_complete_site_page_hashes'))
+    if not needs:
         result['BEARBIT'] = {'status': 'fresh'}
         return result
     from upload_runner import UploadSession
@@ -201,9 +262,9 @@ async def refresh_before_cleaner(app, *, session=None):
     if owns_session: session = UploadSession(app, 'cleaner_' + str(os.getpid()))
     try:
         adapter = await session.adapter('BEARBIT')
-        result['BEARBIT'] = await sync_site(app, adapter)
+        result['BEARBIT'] = await sync_site(app, adapter, kinds=needs)
     except Exception as exc:
-        for kind in KINDS: await app._store_call('record_failure', 'BEARBIT', kind)
+        for kind in needs: await app._store_call('record_failure', 'BEARBIT', kind)
         result['BEARBIT'] = {'status': 'failed', 'error_type': type(exc).__name__}
         print('[Cleaner Sync] site=BEARBIT status=failed error_type=' + type(exc).__name__)
     finally:
