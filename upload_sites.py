@@ -360,6 +360,7 @@ class BrowserSite:
         self.enabled_paths = enabled_paths
         self.cfg = cfg or {}
         self._tab_factory = tab_factory
+        self.read_my_uploads = None
 
     async def open(self, url):
         trusted_url(self.site, url)
@@ -395,6 +396,9 @@ class BrowserSite:
             return await download_listing(self, url)
         listing = listing_identity(self.site, url)
         html, current = await self.open(listing['details_url'])
+        return await self._download_canonical_from_page(listing, html, current)
+
+    async def _download_canonical_from_page(self, listing, html, current):
         if listing_identity(self.site, current) != listing:
             raise UploadBlocked('Listing redirected to a different identity')
         soup = BeautifulSoup(html, 'html.parser'); links = set()
@@ -672,8 +676,67 @@ class BrowserSite:
         node = await self.tab.send(uc.cdp.dom.query_selector(root.node_id, '#frmupload input[type=file][name=file]'))
         await self.tab.send(uc.cdp.dom.set_file_input_files([artifact], node_id=node))
 
+    def _publication_owned(self, html, current, listing):
+        if listing_identity(self.site, current) != listing:
+            return False
+        edit_path = '/bs_edit.php' if self.site == 'BITSUSE' else '/edit.php'
+        for a in BeautifulSoup(html, 'html.parser').select('a[href]'):
+            url = urljoin(current, a['href'])
+            parsed = urlsplit(url)
+            if parsed.path == edit_path and parse_qs(parsed.query).get('id') == [listing['torrent_id']]:
+                try:
+                    trusted_url(self.site, url)
+                except (ValueError, TypeError):
+                    continue
+                return True
+        return False
+
+    async def _resolve_my_uploads(self, job):
+        from upload_logging import log_event
+        try:
+            ids = await asyncio.wait_for(self.read_my_uploads(), timeout=65)
+        except Exception as exc:
+            log_event('stage', job, stage='profile_uploads', status='unavailable',
+                      error_type=type(exc).__name__)
+            return None
+        if not ids:
+            return None
+        details = '/bs_details.php' if self.site == 'BITSUSE' else '/details.php'
+
+        async def matches(listing):
+            html, current = await self.open(listing['details_url'])
+            if not self._publication_owned(html, current, listing):
+                return False
+            canonical = await self._download_canonical_from_page(listing, html, current)
+            return (_extract_torrent_info_hash(canonical) == job['prepared_hash']
+                    and payload_signature(canonical) == publication_signature(job))
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 35
+        checked = 0
+        for tid in ids:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                listing = listing_identity(self.site, self.origin + details + '?id=' + tid)
+                checked += 1
+                if await asyncio.wait_for(matches(listing), timeout=min(14, remaining)):
+                    log_event('stage', job, stage='profile_uploads', status='matched',
+                              listing_id=tid, candidates_checked=checked)
+                    return listing
+            except Exception:
+                continue
+        log_event('stage', job, stage='profile_uploads', status='unconfirmed',
+                  candidates_checked=checked)
+        return None
+
     async def resolve_publication(self, job):
-        """Read-only recovery for Bitsuse's successful redirect back to browse."""
+        """Recover a publication through authenticated reads, without submitting again."""
+        if self.site in ('BITSUSE', 'DEDBIT') and self.read_my_uploads:
+            listing = await self._resolve_my_uploads(job)
+            if listing:
+                return listing
         evidence = await self.check_duplicates(job)
         listing = evidence.get('listing')
         if evidence.get('status') != 'duplicate' or not evidence.get('complete') or not listing:
@@ -683,13 +746,7 @@ class BrowserSite:
                 or payload_signature(canonical) != publication_signature(job)):
             return None
         html, current = await self.open(listing['details_url'])
-        soup = BeautifulSoup(html, 'html.parser')
-        edit_path = '/bs_edit.php' if self.site == 'BITSUSE' else '/edit.php'
-        can_edit = any(urlsplit(urljoin(current, a['href'])).path == edit_path
-                       and parse_qs(urlsplit(a['href']).query).get('id') == [listing['torrent_id']]
-                       and urlsplit(urljoin(current, a['href'])).hostname == urlsplit(self.origin).hostname
-                       for a in soup.select('a[href]'))
-        return listing if can_edit else None
+        return listing if self._publication_owned(html, current, listing) else None
 
     async def submit(self, job):
         self._publication_context = {'stage': 'prepare_submit'}
@@ -700,6 +757,7 @@ class BrowserSite:
         self._publication_context = {'stage': 'submit'}
         await self.tab.evaluate("document.getElementById('frmupload').requestSubmit()")
         self._publication_context = {'stage': 'await_result'}
+        browse_paths = {'DEDBIT': '/browse.php', 'BITSUSE': '/bs_browse.php'}
         for _ in range(30):
             await asyncio.sleep(1)
             current = await self.tab.evaluate('window.location.href')
@@ -716,21 +774,19 @@ class BrowserSite:
                     # An unknown server failure does not prove the POST had no side effects.
                     # Keep the job uncertain until its destination listing is checked.
                     raise UploadBlocked('Destination returned Upload failed; inspect the destination before retrying')
-            if self.site == 'BITSUSE' and urlsplit(current).path == '/bs_browse.php':
-                # Bitsuse reports a successful POST by returning to browse. Do not
-                # spend the remaining wait budget on a page that cannot carry a
-                # listing identity; resolve it below with read-only searches.
+            if urlsplit(current).path == browse_paths.get(self.site):
                 break
             try:
                 listing = listing_identity(self.site, current)
                 authenticated(BeautifulSoup(await self.tab.get_content(), 'html.parser'), self.site, current)
                 return listing
             except ValueError: pass
-        if self.site == 'BITSUSE' and urlsplit(current).path == '/bs_browse.php':
+        if urlsplit(current).path == browse_paths.get(self.site):
             self._publication_context['stage'] = 'resolve_listing'
-            # A freshly published listing is not always searchable immediately.
-            # Retry only authenticated reads; never repeat the POST.
-            for delay in (0, 5, 15, 30):
+            # Leave delayed checks to the queue when the authenticated profile
+            # is available. Otherwise keep the short Browse retry schedule.
+            delays = (0,) if self.read_my_uploads else (0, 5, 15, 30)
+            for delay in delays:
                 if delay:
                     await asyncio.sleep(delay)
                 listing = await self.resolve_publication(job)

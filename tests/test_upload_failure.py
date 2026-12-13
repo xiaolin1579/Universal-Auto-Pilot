@@ -40,6 +40,18 @@ class UploadFailureTests(unittest.IsolatedAsyncioTestCase):
         adapter.tab.evaluate.assert_any_await(
             "document.getElementById('frmupload').requestSubmit()")
 
+    async def test_dedbit_browse_redirect_uses_profile_recovery_once(self):
+        adapter = BrowserSite('DEDBIT', AsyncMock())
+        adapter.tab.evaluate.side_effect = [None, 'https://www.dedbit.com/browse.php']
+        adapter.read_my_uploads = AsyncMock(return_value=[])
+        adapter.check_duplicates = AsyncMock(return_value={'status': 'clear', 'complete': True})
+        with patch('upload_sites.asyncio.sleep', new=AsyncMock()):
+            with self.assertRaisesRegex(UploadBlocked, 'Publication result unconfirmed'):
+                await adapter.submit({})
+        adapter.read_my_uploads.assert_awaited_once()
+        adapter.check_duplicates.assert_awaited_once_with({})
+        self.assertEqual(adapter.tab.evaluate.await_count, 2)
+
     async def test_confirmed_title_limit_remains_explicit_rejection(self):
         error = known_upload_rejection(
             '<title>Upload failed!</title><h1>Upload failed!</h1>'

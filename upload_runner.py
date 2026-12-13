@@ -61,6 +61,8 @@ class UploadSession:
         self._web_unavailable = False
         self._prepare_stage = None
         self._cleanup_pending = False
+        self._profile_adapter = None
+        self._profile_login_attempted = False
         settings = (getattr(app, 'CFG', {}) or {}).get('SETTING') or {}
         self._reuse_tab = settings.get('browser_reuse_upload_tab', True) is True
 
@@ -73,6 +75,30 @@ class UploadSession:
             for adapter in self.adapters.values():
                 adapter.form = None
         self._active_site = site
+
+    async def _read_my_uploads(self, adapter):
+        from shared_user_stats import shared_account_key
+        from upload_profile import read_profile_uploads
+
+        if adapter.site == 'DEDBIT':
+            return await read_profile_uploads(adapter)
+        configs = {entry['name'].upper(): entry for entry in self.app.CFG.get('SITE', [])
+                   if entry.get('enable') is True and entry.get('name')}
+        dedbit, bitsuse = configs.get('DEDBIT', {}), configs.get('BITSUSE', {})
+        account = shared_account_key('DEDBIT', dedbit.get('username'))
+        if account is None or account != shared_account_key('BITSUSE', bitsuse.get('username')):
+            return []
+        if self._profile_adapter is None:
+            if self._profile_login_attempted or self.browser is None:
+                return []
+            self._profile_login_attempted = True
+            # Check the shared profile without taking the active BITSUSE tab
+            # away from its submission result.
+            tab = await self.browser.get('about:blank', new_tab=True)
+            if not await self.app.ensure_site_logged_in(tab, dedbit):
+                return []
+            self._profile_adapter = BrowserSite('DEDBIT', tab)
+        return await read_profile_uploads(self._profile_adapter)
 
     async def adapter(self, site):
         # Retrying this constructor can only repeat navigation/login, never a
@@ -143,6 +169,8 @@ class UploadSession:
             self.adapters.clear()
             self._shared_tab = None
             self._active_site = None
+            self._profile_adapter = None
+            self._profile_login_attempted = False
         if site in self.adapters:
             await self._activate_site(site)
             return self.adapters[site]
@@ -185,6 +213,8 @@ class UploadSession:
         adapter = BrowserSite(site, tab, enabled_paths={urlsplit(z.get('url', '')).path
                     for z in config.get('target_urls', []) if isinstance(z, dict) and z.get('enable', True)},
                     cfg=self.app.CFG, tab_factory=tab_factory)
+        if site in ('DEDBIT', 'BITSUSE'):
+            adapter.read_my_uploads = lambda: self._read_my_uploads(adapter)
         log_event('site_ready', site=site)
         self.adapters[site] = adapter
         return adapter
@@ -196,6 +226,8 @@ class UploadSession:
                 return False
             self.adapters.clear()
             self._shared_tab = None
+            self._profile_adapter = None
+            self._profile_login_attempted = False
             self._active_site = None
             self.browser = None
             self._first_tab_used = False

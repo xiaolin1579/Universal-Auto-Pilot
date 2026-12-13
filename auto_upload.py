@@ -157,7 +157,7 @@ def publication_failure(adapter, error):
     context = getattr(adapter, '_publication_context', None)
     context = context if isinstance(context, dict) else {}
     stages = {'prepare_submit', 'submit', 'await_result', 'resolve_listing'}
-    paths = {'/upload.php', '/bs_upload.php', '/takeupload.php', '/browse.php', '/bs_browse.php',
+    paths = {'/upload.php', '/bs_upload.php', '/takeupload.php', '/browse.php', '/bs_browse.php', '/profile.php',
              '/details.php', '/bs_details.php', '/login.php', '/bs_login.php'}
     codes = {'title_too_long', 'upload_failed_unclassified'}
     return {'response_code': context.get('response_code') if context.get('response_code') in codes else 'unknown',
