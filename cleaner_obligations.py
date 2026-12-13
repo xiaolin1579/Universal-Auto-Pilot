@@ -5,6 +5,7 @@ retain protection. This collector never downloads payloads or changes tasks.
 """
 import asyncio
 import os
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -20,6 +21,7 @@ from upload_sites import authenticated, listing_identity, navigation_query, trus
 PATHS = {'hr': '/myhr.php', 'quest_seed': '/mybonus.php'}
 QUEST_SYNC_SECONDS = 75
 MIN_CLEANER_PROOF_LIFETIME = timedelta(minutes=5)
+COMPLETED_QUEST_CHIP = re.compile(r'ครบแล้ว(?:\s*✔\ufe0f?)?')
 
 
 @dataclass(frozen=True)
@@ -103,7 +105,7 @@ def parse_obligation_page(site, kind, html, current):
             continue
         if kind == 'quest_seed':
             chips = {chip.get_text(' ', strip=True) for chip in row.select('span.bbx-chip')}
-            if chips == {'ครบแล้ว'}:
+            if chips and all(COMPLETED_QUEST_CHIP.fullmatch(chip) for chip in chips):
                 completed.update(row_ids)
                 continue
         ids.update(row_ids)

@@ -373,7 +373,7 @@ class SnapshotSyncTests(unittest.IsolatedAsyncioTestCase):
             '</ul><a href="?page=2" rel="next">Next</a>')
         second = AUTH + ('<ul class="bbx-qlist">'
             '<li><a href="details.php?id=1">one</a><span class="bbx-chip">พัก</span></li>'
-            '<li><a href="details.php?id=3">three</a><span class="bbx-chip">ครบแล้ว</span></li></ul>')
+            '<li><a href="details.php?id=3">three</a><span class="bbx-chip">ครบแล้ว <b>✔</b></span></li></ul>')
         adapter = SimpleNamespace(site='BEARBIT', origin=ORIGIN, open=AsyncMock(
             side_effect=lambda url: (second if '?page=2' in url else first, url)),
             download_listing=AsyncMock())
