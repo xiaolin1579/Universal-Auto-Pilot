@@ -5753,6 +5753,8 @@ def _read_storage_inventory(node):
 
 class NodeCleaner:
     _PROTECTED_CACHE_STORAGE = None
+    _RECLAIM_CURSOR = {}
+    _RECLAIM_CURSOR_LOCK = threading.Lock()
 
     def __init__(self, node_obj, node_clean_cfg, global_clean_cfg):
         self.node = node_obj
@@ -6415,7 +6417,8 @@ class NodeCleaner:
             if not raw_torrents:
                 return {}
 
-            with CleanerDenyFilter(_mapping_store(), self.global_cfg.get('site_obligations', {}), self.node.name) as denied:
+            with CleanerDenyFilter(_mapping_store(), self.global_cfg.get('site_obligations', {}),
+                                  self.node.name, resolve_site=_canonical_mapping_site) as denied:
                 now = time.time()
                 for t in raw_torrents:
                     if stop_event.is_set() or not self.enabled():
@@ -6518,7 +6521,8 @@ class NodeCleaner:
             scannable_torrents = []
             current_ts = time.time()
 
-            with CleanerDenyFilter(_mapping_store(), self.global_cfg.get('site_obligations', {}), self.node.name) as denied:
+            with CleanerDenyFilter(_mapping_store(), self.global_cfg.get('site_obligations', {}),
+                                  self.node.name, resolve_site=_canonical_mapping_site) as denied:
                 for t in raw_torrents:
                     t_hash = t.get('hash')
                     if denied.reason(t_hash):
@@ -6580,17 +6584,25 @@ class NodeCleaner:
                 score = t['_calculated_size_gb']
                 if (t.get('up_speed', 0) == 0 and t.get('leechers', 0) == 0):
                     score *= 10.0
-                return score
+                return -score, t['hash']
 
-            scannable_torrents.sort(key=get_priority_score, reverse=True)
-            
-            # เลือกเป้าหมาย
-            targets = scannable_torrents[:15 if is_emergency else 6]
-            
-            # 4. Authorization / Purge
-            for t in targets:
+            scannable_torrents.sort(key=get_priority_score)
+            cursor_key = (self.node.name, is_emergency)
+            with self._RECLAIM_CURSOR_LOCK:
+                previous = self._RECLAIM_CURSOR.get(cursor_key)
+            # A failed candidate must not occupy the same slot every pass.
+            # Resume by sort key even if the last checked torrent was removed.
+            offset = next((i for i, t in enumerate(scannable_torrents)
+                           if previous is None or get_priority_score(t) > previous), 0)
+            limit = min(len(scannable_torrents), 15 if is_emergency else 6)
+            print(f'[Cleaner Reclaim] candidates={len(scannable_torrents)} '
+                  f'checks={limit} start={offset} node={self.node.name}')
+            for index in range(limit):
                 if stop_event.is_set() or not self.enabled():
                     break
+                t = scannable_torrents[(offset + index) % len(scannable_torrents)]
+                with self._RECLAIM_CURSOR_LOCK:
+                    self._RECLAIM_CURSOR[cursor_key] = get_priority_score(t)
                 print(
                     f"🔎 [PURGE CANDIDATE] "
                     f"{t.get('name', 'Unknown')} "
@@ -8417,7 +8429,6 @@ async def perform_hr_cleanup(site_key, db, current_hr_ids):
                 # ถ้าไม่ได้ติด Seed Quest อยู่ด้วย ถึงจะเปลี่ยนเป็น COMPLETED
                 if not info.get("seed_quest"):
                     info["status"] = "COMPLETED"
-                    info["seed_quest_completed_at"] = get_now().strftime("%Y-%m-%d %H:%M")
                 
                 info["hr_status"] = "none"
                 info["hr_completed_at"] = get_now().strftime("%Y-%m-%d %H:%M")

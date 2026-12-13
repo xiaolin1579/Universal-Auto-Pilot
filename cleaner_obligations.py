@@ -4,6 +4,7 @@ Missing endpoints, login redirects, pagination failures and unresolved hashes
 retain protection. This collector never downloads payloads or changes tasks.
 """
 import asyncio
+from bisect import bisect_right
 import os
 import re
 from contextlib import asynccontextmanager
@@ -22,6 +23,9 @@ PATHS = {'hr': '/myhr.php', 'quest_seed': '/mybonus.php'}
 QUEST_SYNC_SECONDS = 75
 MIN_CLEANER_PROOF_LIFETIME = timedelta(minutes=5)
 COMPLETED_QUEST_CHIP = re.compile(r'ครบแล้ว(?:\s*✔\ufe0f?)?')
+VIP_EXEMPT_SUMMARY = re.compile(r'และอีก\s+[0-9,]+\s+ไฟล์')
+VIP_BIND_LIMIT = 4
+VIP_BIND_SECONDS = 18
 
 
 @dataclass(frozen=True)
@@ -33,13 +37,13 @@ class ObligationPage:
 
 
 def _hr_tables(soup):
-    tables = soup.select('table.t')
-    headings = soup.select('#myhr .lhead')
+    root = soup.select_one('#myhr')
+    tables = (root or soup).select('table.t')
+    headings = root.select('.lhead') if root else []
     scoped = soup.select_one('div.vipbox') is not None or any(
         'ระหว่าง' in h.get_text() and 'VIP' in h.get_text() for h in headings)
     if not scoped:
         return [(table, False) for table in tables], None
-    root = soup.select_one('#myhr')
     if root is None:
         raise UploadBlocked('VIP H&R sections are unverified')
     sections = {}
@@ -78,7 +82,7 @@ def parse_obligation_page(site, kind, html, current):
     ids = set(); exempt_ids = None; completed = set()
     if kind == 'hr':
         containers, exempt_ids = _hr_tables(soup)
-        empty = soup.select_one('td.empty') is not None
+        empty = any(table.select_one('td.empty') is not None for table, _ in containers)
         rows = [(row, exempt) for table, exempt in containers for row in table.select('tr')
                 if not row.find('th') and not row.select_one('td.empty')]
         if not containers and not empty:
@@ -92,9 +96,9 @@ def parse_obligation_page(site, kind, html, current):
     for row, exempt in rows:
         links = [a for a in row.select('a[href]') if urlsplit(urljoin(current, a['href'])).path == '/details.php']
         if not links:
-            if kind == 'quest_seed':
-                raise UploadBlocked('Seed Quest listing could not be identified')
-            continue
+            if exempt and VIP_EXEMPT_SUMMARY.fullmatch(row.get_text(' ', strip=True)):
+                continue
+            raise UploadBlocked('Obligation listing could not be identified')
         row_ids = {listing_identity(site, urljoin(current, a['href']))['torrent_id'] for a in links}
         if len(row_ids) != 1:
             raise UploadBlocked('Obligation listing identity is ambiguous')
@@ -119,8 +123,8 @@ def parse_obligation_page(site, kind, html, current):
         if parsed.path != PATHS[kind]: continue
         query = parse_qs(parsed.query, keep_blank_values=True)
         paged = any(k in query for k in ('page', 'p', 'offset'))
-        if kind == 'quest_seed' and 'next' in a.get('rel', []) and not paged:
-            raise UploadBlocked('Seed Quest next page is unverified')
+        if 'next' in a.get('rel', []) and not paged:
+            raise UploadBlocked('Obligation next page is unverified')
         if paged:
             trusted_url(site, url)
             if not set(query) <= {'page', 'p', 'offset'} or any(len(v) != 1 or not v[0].isdigit() for v in query.values()):
@@ -185,21 +189,33 @@ async def sync_site(app, adapter, max_pages=20, max_resolve=30, *, kinds=KINDS):
             stage = 'record_snapshot'
             completed.difference_update(required)
             if quest:
-                await app._store_call('record_required_snapshot', site, kind, required, 900, None, completed)
-            elif exempt is None:
-                await app._store_call('record_required_snapshot', site, kind, required)
+                snapshot = await app._store_call(
+                    'record_required_snapshot', site, kind, required, 900, None, completed)
+                missing = snapshot['missing_ids']
+                offset = bisect_right(missing, snapshot['resolve_cursor']) if snapshot['resolve_cursor'] else 0
+                unresolved = missing[offset:] + missing[:offset]
+                exempt_unbound = []
             else:
-                await app._store_call('record_required_snapshot', site, kind, required, 900, exempt)
-            data = await asyncio.to_thread(app._mapping_store().read)
-            unresolved = [tid for tid in sorted(required)
-                          if not data['site_records'][site + ':' + tid].get('infohash')]
-            del data
+                if exempt is None:
+                    await app._store_call('record_required_snapshot', site, kind, required)
+                else:
+                    await app._store_call('record_required_snapshot', site, kind, required, 900, exempt)
+                data = await asyncio.to_thread(app._mapping_store().read)
+                unresolved = [tid for tid in sorted(required)
+                              if not data['site_records'][site + ':' + tid].get('infohash')]
+                exempt_unbound = [tid for tid in sorted(exempt or (), key=int, reverse=True)
+                                  if not data['site_records'][site + ':' + tid].get('infohash')]
+                del data
             stage = 'resolve_hashes'
             resolved = {}
+            last_attempted = None
+            attempts = 0
             for tid in unresolved[:max_resolve]:
                 if stopping(): raise UploadBlocked('Obligation read interrupted by shutdown')
                 if quest and asyncio.get_running_loop().time() >= deadline:
                     break
+                last_attempted = tid
+                attempts += 1
                 try:
                     content = await read(adapter.download_listing, adapter.origin + '/details.php?id=' + tid, 20)
                     digest = _extract_torrent_info_hash(content)
@@ -214,16 +230,52 @@ async def sync_site(app, adapter, max_pages=20, max_resolve=30, *, kinds=KINDS):
                 else:
                     await app._store_call('bind_obligation_listing', site, tid, digest)
             if stopping(): raise UploadBlocked('Obligation read interrupted by shutdown')
-            if resolved:
-                await app._store_call('bind_obligation_listings', site, resolved)
-            complete = await app._store_call('finalize_required_snapshot', site, kind)
+            if quest:
+                missing = (await app._store_call('finish_quest_resolution', site, snapshot['snapshot_id'],
+                                                 resolved, last_attempted)
+                           if last_attempted is not None else unresolved)
+                complete = missing == []
+            else:
+                complete = await app._store_call('finalize_required_snapshot', site, kind)
             result[kind] = {'status': 'ok' if complete else 'unresolved_hashes',
                             'required': len(required), 'pages': len(visited)}
             if exempt is not None:
-                result[kind].update(exempt=len(exempt), scope='explicit_listings')
+                # Approved exemption rows can be bound using the exact listing's
+                # metainfo. Missing optional bindings do not invalidate others.
+                stage = 'resolve_exempt_hashes'
+                bound = {}
+                if complete and exempt_unbound:
+                    remaining_slots = min(VIP_BIND_LIMIT, max(0, max_resolve - len(unresolved)))
+                    loop = asyncio.get_running_loop()
+                    exempt_deadline = loop.time() + VIP_BIND_SECONDS
+                    for tid in exempt_unbound[:remaining_slots]:
+                        if stopping():
+                            break
+                        remaining = exempt_deadline - loop.time()
+                        if remaining <= 0:
+                            break
+                        try:
+                            content = await asyncio.wait_for(
+                                adapter.download_listing(adapter.origin + '/details.php?id=' + tid),
+                                timeout=min(6, remaining))
+                            digest = _extract_torrent_info_hash(content)
+                        except Exception:
+                            continue
+                        if digest:
+                            bound[tid] = digest
+                    if stopping():
+                        raise UploadBlocked('Obligation read interrupted by shutdown')
+                    if bound:
+                        await app._store_call('bind_obligation_listings', site, bound)
+                result[kind].update(exempt=len(exempt), scope='explicit_listings',
+                                    exempt_bound=len(exempt) - len(exempt_unbound) + len(bound),
+                                    exempt_unbound=len(exempt_unbound) - len(bound))
             if quest:
-                result[kind].update(completed=len(completed), resolved=len(resolved),
-                                    unresolved=len(unresolved) - len(resolved))
+                if missing is None:
+                    result[kind] = {'status': 'failed', 'stage': 'snapshot_changed'}
+                else:
+                    result[kind].update(completed=len(completed), attempts=attempts,
+                                        resolved=len(resolved), unresolved=len(missing))
         except Exception as exc:
             await app._store_call('record_failure', site, kind)
             result[kind] = {'status': 'failed', 'stage': stage, 'error_type': type(exc).__name__}

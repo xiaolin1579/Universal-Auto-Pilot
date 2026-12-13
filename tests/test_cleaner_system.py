@@ -422,6 +422,59 @@ class SnapshotSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('ยังต้อง seed 1 งาน', notify.await_args.args[0])
         self.assertIn('ครบแล้วตามหน้าเว็บ 1 งาน', notify.await_args.args[0])
 
+    async def test_quest_with_known_hashes_finalizes_in_one_write_and_distinguishes_absence(self):
+        self.store.record_required_snapshot('BEARBIT', 'hr', [])
+        self.store.finalize_required_snapshot('BEARBIT', 'hr')
+        self.store.record_required_snapshot('BEARBIT', 'quest_seed', ['1', '2', '3'])
+        self.store.bind_obligation_listings('BEARBIT', {'1': A, '2': B, '3': 'c'*40})
+        self.store.save_site_view('BEARBIT', {
+            '2': {'status': 'PROTECTED', 'seed_quest': True},
+            '3': {'status': 'PROTECTED', 'seed_quest': True},
+        })
+        html = AUTH + ('<ul class="bbx-qlist"><li><a href="details.php?id=1">one</a></li>'
+                       '<li><a href="details.php?id=2">two</a><span class="bbx-chip">ครบแล้ว ✔</span></li></ul>')
+        adapter = SimpleNamespace(site='BEARBIT', origin=ORIGIN,
+            open=AsyncMock(return_value=(html, ORIGIN + '/mybonus.php')), download_listing=AsyncMock())
+        application = self.application()
+        application._store_call = AsyncMock(wraps=application._store_call)
+        application._mapping_store = Mock(side_effect=AssertionError('Unexpected separate mapping read'))
+        result = await sync_site(application, adapter, kinds=('quest_seed',))
+        self.assertEqual(result['quest_seed']['status'], 'ok')
+        self.assertEqual(result['quest_seed']['attempts'], 0)
+        self.assertEqual([call.args[0] for call in application._store_call.await_args_list],
+                         ['record_failure', 'record_required_snapshot'])
+        adapter.download_listing.assert_not_awaited()
+        self.assertEqual(self.store.protection_status(A, ['BEARBIT']), 'PROTECTED')
+        self.assertEqual(self.store.protection_status(B, ['BEARBIT']), 'NORMAL')
+        records = self.store.read()['site_records']
+        self.assertEqual(records['BEARBIT:2']['legacy_state']['seed_state'], 'completed')
+        self.assertEqual(records['BEARBIT:3']['legacy_state']['seed_state'], 'not_listed')
+        self.assertEqual(records['BEARBIT:3']['legacy_state']['status'], 'NORMAL')
+        self.assertNotIn('seed_quest_completed_at', records['BEARBIT:3']['legacy_state'])
+
+    async def test_quest_missing_hash_cursor_moves_past_timeouts_across_rounds(self):
+        html = AUTH + '<ul class="bbx-qlist">' + ''.join(
+            f'<li><a href="details.php?id={tid}">item</a></li>' for tid in (1, 2, 3)) + '</ul>'
+        content = bencode({b'info': {b'name': b'file', b'length': 1, b'piece length': 1, b'pieces': b'x'*20}})
+        adapter = SimpleNamespace(site='BEARBIT', origin=ORIGIN,
+            open=AsyncMock(return_value=(html, ORIGIN + '/mybonus.php')),
+            download_listing=AsyncMock(side_effect=[TimeoutError(), content, TimeoutError(), content]))
+        for expected_remaining in (3, 2, 2, 1):
+            result = await sync_site(self.application(), adapter, max_resolve=1, kinds=('quest_seed',))
+            self.assertEqual(result['quest_seed']['unresolved'], expected_remaining)
+        self.assertEqual([call.args[0].rsplit('=', 1)[1] for call in adapter.download_listing.await_args_list],
+                         ['1', '2', '3', '1'])
+
+    async def test_stale_quest_resolution_cannot_modify_newer_observation(self):
+        first = self.store.record_required_snapshot('BEARBIT', 'quest_seed', ['1'], 900, None, [])
+        second = self.store.record_required_snapshot('BEARBIT', 'quest_seed', ['2'], 900, None, [])
+        self.assertIsNone(self.store.finish_quest_resolution('BEARBIT', first['snapshot_id'], {'1': A}, '1'))
+        data = self.store.read()
+        self.assertIsNone(data['site_records']['BEARBIT:1']['infohash'])
+        proof = data['site_sync']['BEARBIT']['quest_seed']
+        self.assertEqual(proof['snapshot_id'], second['snapshot_id'])
+        self.assertNotIn('resolve_cursor', proof)
+
     async def test_worker_thread_notification_is_scheduled_on_the_event_loop(self):
         cleaner=app.NodeCleaner(SimpleNamespace(name='fake'),{'enable':True},{'enable':True})
         notify=AsyncMock()

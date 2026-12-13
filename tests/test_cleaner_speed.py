@@ -68,6 +68,47 @@ class DenyFilterTests(unittest.TestCase):
             self.assertNotIn('legacy_state',denied.snapshot['site_records']['BEARBIT:1'])
         self.assertIsNone(denied.snapshot)
 
+    def test_vip_known_site_without_listing_is_denied_before_client_while_other_sites_are_checked(self):
+        self.capture()
+        self.store.update(lambda d: d['torrents'].extend([
+            {'client_info': {'hash': A}, 'known_sites': ['bearbit']},
+            {'client_info': {'hash': B}, 'known_sites': ['DEDBIT']},
+        ]))
+        self.observe()
+        self.store.record_required_snapshot('BEARBIT', 'hr', [], 900, ['1'])
+        self.store.finalize_required_snapshot('BEARBIT', 'hr')
+        now = time.time()
+        rows = [{'hash': digest, 'progress': 1, 'amount_left': 0, 'ratio': 2,
+                 'size_bytes': size * 1024**3, 'added_on': now-45_000, 'ts_finished': now-44_000,
+                 'up_speed': 0, 'leechers': 0} for digest, size in ((A, 30), (B, 2))]
+        node = SimpleNamespace(name='test-vip', free_gb=0, allow_space_reclaim=True,
+                               refresh_status=Mock(return_value=True), get_all_torrents_info=Mock(return_value=rows))
+        cleaner = app.NodeCleaner(node, {'enable': True},
+                                  {'enable': True, 'site_obligations': {'DEDBIT': 'cleaner_policy'}})
+        cleaner._hard_purge_sequence = Mock(return_value=False)
+        with patch.object(app, '_mapping_store', return_value=self.store), \
+                patch.object(app, 'CFG', {'SITE': [{'name': 'BEARBIT'}, {'name': 'DEDBIT'}]}), \
+                patch.object(app, 'stop_event', threading.Event()):
+            self.assertFalse(cleaner.smart_reclaim_process(10))
+        cleaner._hard_purge_sequence.assert_called_once_with(B)
+
+    def test_reclaim_checks_following_candidates_in_next_pass_with_same_node_name(self):
+        self.capture()
+        now = time.time()
+        hashes = [f'{i:040x}' for i in range(1, 9)]
+        rows = [{'hash': digest, 'progress': 1, 'amount_left': 0, 'ratio': 2,
+                 'size_bytes': (20-i) * 1024**3, 'added_on': now-45_000, 'ts_finished': now-44_000,
+                 'up_speed': 0, 'leechers': 0} for i, digest in enumerate(hashes)]
+        for expected in (hashes[:6], hashes[6:] + hashes[:4]):
+            node = SimpleNamespace(name='test-rotate', free_gb=0, allow_space_reclaim=True,
+                                   refresh_status=Mock(return_value=True), get_all_torrents_info=Mock(return_value=rows))
+            cleaner = app.NodeCleaner(node, {'enable': True}, {'enable': True})
+            cleaner._hard_purge_sequence = Mock(return_value=False)
+            with patch.object(app, '_mapping_store', return_value=self.store), \
+                    patch.object(app, 'stop_event', threading.Event()):
+                self.assertFalse(cleaner.smart_reclaim_process(10))
+            self.assertEqual([call.args[0] for call in cleaner._hard_purge_sequence.call_args_list], expected)
+
     def test_unreadable_ledger_is_tried_once_and_never_passes_candidates(self):
         self.capture(); store=SimpleNamespace(read=Mock(side_effect=ValueError('invalid')))
         with CleanerDenyFilter(store,{},'test') as denied:

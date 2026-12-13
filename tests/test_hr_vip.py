@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 import main as app
 from auto_upload import UploadBlocked
 from cleaner_obligations import parse_obligation_page, sync_site
+from torrent_metainfo import bencode, _extract_torrent_info_hash
 from torrent_store import MappingStore
 
 ORIGIN = 'https://bearbit.org'
@@ -62,6 +63,8 @@ class VipParserTests(unittest.TestCase):
                      vip_page().replace('>ยกเว้น</span>', '>ไม่ได้ยกเว้น</span>'),
                      vip_page().replace('details.php?id=2', 'details.php?id=1'),
                      vip_page().replace('Example prior download', 'และอีก 5 ไฟล์'),
+                     vip_page().replace('details.php?id=1', 'unidentified.php'),
+                     vip_page() + '<a href="?offset=" rel="next">Next</a>',
                      vip_page().replace('ก่อนเป็น VIP และยัง seed ไม่ครบ', 'ไม่ทราบประเภท')):
             with self.subTest(html_length=len(html)), self.assertRaises(UploadBlocked):
                 self.parse(html)
@@ -168,6 +171,27 @@ class VipSyncTests(VipFixture, unittest.IsolatedAsyncioTestCase):
         adapter.download_listing.assert_not_awaited()
         self.assertEqual(self.store.protection_status(B, ['BEARBIT']), 'NORMAL')
         self.assertEqual(self.store.protection_status(C, ['BEARBIT']), 'PROTECTED')
+
+    async def test_vip_collector_binds_visible_exemption_when_another_listing_times_out(self):
+        # Both explicit exemptions start without a local hash binding.
+        page = vip_page(pending=False).replace(
+            '<tr><td colspan="4">', '<tr><td><a href="details.php?id=4">Other sample</a></td>'
+            '<td><span>ยกเว้น</span></td></tr><tr><td colspan="4">')
+        self.store.update(lambda d: d['site_records']['BEARBIT:2'].update(infohash=None))
+        content = bencode({b'info': {b'name': b'file', b'length': 1, b'piece length': 1, b'pieces': b'x'*20}})
+        digest = _extract_torrent_info_hash(content)
+        adapter = SimpleNamespace(site='BEARBIT', origin=ORIGIN,
+            open=AsyncMock(return_value=(page, ORIGIN + '/myhr.php')),
+            download_listing=AsyncMock(side_effect=[TimeoutError(), content]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = await sync_site(self.application(), adapter, kinds=('hr',))
+        self.assertEqual(result['hr']['exempt_bound'], 1)
+        self.assertEqual(result['hr']['exempt_unbound'], 1)
+        self.assertEqual(self.store.protection_status(digest, ['BEARBIT']), 'NORMAL')
+        self.assertEqual(self.store.protection_status(B, ['BEARBIT']), 'UNKNOWN')
+        self.assertEqual(self.store.protection_status(C, ['BEARBIT']), 'PROTECTED')
+        self.assertEqual([call.args[0] for call in adapter.download_listing.await_args_list],
+                         [ORIGIN + '/details.php?id=4', ORIGIN + '/details.php?id=2'])
 
     async def test_legacy_vip_sync_never_runs_absence_cleanup_or_downloads(self):
         page = SimpleNamespace(get=AsyncMock(), get_content=AsyncMock(return_value=vip_page()),
