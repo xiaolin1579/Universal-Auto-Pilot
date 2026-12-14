@@ -97,6 +97,49 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.site.submit.await_count, 1)
         self.assertEqual(self.ledger.get(jobs[1]['id'])['state'], 'prepared')
 
+    async def test_two_rechecks_overlap_on_one_storage(self):
+        jobs = self.jobs_and_client(3)
+        self.cfg.update(max_rechecks_per_storage=2, max_jobs_per_cycle=2)
+        self.app.CFG['NODES'] = [{'name': self.node.name, 'storage_id': 'shared'}]
+        release = threading.Event()
+        two_polling = threading.Event()
+        lock = threading.Lock()
+        active = set()
+        inventory = self.client.inventory
+        checking_rows = {}
+
+        def live_row(target, **kwargs):
+            with lock:
+                row = checking_rows.get(target)
+            return row if row is not None else inventory(target, **kwargs)
+
+        self.client.inventory = Mock(side_effect=live_row)
+
+        def seed(key, client, resume, *, wait_seconds, **kwargs):
+            if wait_seconds == 0:
+                job = self.ledger.transition(key, {'verified'}, 'rechecking', recheck_observed=True)
+                with lock:
+                    checking_rows[job['target_hash']] = {'state': 'checkingUP'}
+                return job
+            with lock:
+                active.add(key)
+                if len(active) == 2:
+                    two_polling.set()
+            if not release.wait(5):
+                raise AssertionError('Second recheck did not start')
+            return self.ledger.transition(key, {'rechecking'}, 'seeding')
+
+        task = asyncio.create_task(self.run_pipeline(seed))
+        try:
+            self.assertTrue(await asyncio.to_thread(two_polling.wait, 3))
+            self.assertEqual(self.site.submit.await_count, 2)
+            self.assertEqual(self.ledger.get(jobs[2]['id'])['state'], 'prepared')
+        finally:
+            release.set()
+            result = await task
+        self.assertCountEqual([item['state'] for item in result], ['seeding', 'seeding'])
+        self.session.close.assert_awaited_once()
+
     async def test_cancelled_cycle_joins_client_thread_before_closing_browser(self):
         self.jobs_and_client(1)
         started, finished = threading.Event(), threading.Event()
@@ -130,12 +173,12 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StorageGateTests(RecoveryFixture, unittest.TestCase):
-    def make_gate(self, shared=True):
+    def make_gate(self, shared=True, limit=1):
         job = self.ledger.get(self.key)
         self.ledger.transition(self.key, {job['state']}, 'verified', target_hash=self.digest)
         first = SimpleNamespace(name='test', get_all_torrents_info=Mock(return_value=[]))
         second = SimpleNamespace(name='other', get_all_torrents_info=Mock(return_value=[]))
-        app = SimpleNamespace(CFG={})
+        app = SimpleNamespace(CFG={'AUTO_UPLOAD': {'max_rechecks_per_storage': limit}})
         active = [(first, {'storage_id': 'one'}), (second, {'storage_id': 'one' if shared else 'two'})]
         clients = {'test': self.client, 'other': SimpleNamespace(name='other', inventory=Mock())}
         self.access = ClientAccess(lambda node: clients[node.name])
@@ -198,6 +241,20 @@ class StorageGateTests(RecoveryFixture, unittest.TestCase):
         finally:
             release.set(); thread.join(3)
         self.assertFalse(thread.is_alive())
+
+    def test_two_slot_gate_counts_each_live_torrent_only_once(self):
+        self.make_gate(limit=2)
+        running = self.ledger.get(self.key)
+        running.update(id='f' * 64, source_node='other', target_hash='b' * 40,
+                       state='rechecking', recheck_observed=True)
+        self.store.update(lambda data: data['upload_jobs'].update({running['id']: running}))
+        other = self.access.client(self.second)
+        other._client.inventory.return_value = {'state': 'checkingDL'}
+        self.second.get_all_torrents_info.return_value = [{'hash': 'b' * 40, 'state': 'checkingDL'}]
+        self.assertIsNone(self.run_gate()[1])
+        self.second.get_all_torrents_info.return_value.append({'hash': 'c' * 40, 'state': 'checkingUP'})
+        self.assertEqual(self.run_gate()[1], 'storage_recheck_busy')
+        self.worker.seed.assert_called_once()
 
 
 class ClientSerializationTests(unittest.IsolatedAsyncioTestCase):

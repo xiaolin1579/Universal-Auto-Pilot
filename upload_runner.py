@@ -351,8 +351,7 @@ async def run_cycle(app, active_nodes):
     session = UploadSession(app)
     access = ClientAccess(lambda node: client_for(app, node))
     seed_gate = StorageSeedGate(app, ledger, active_nodes, access)
-    seed_task = None
-    seed_meta = None
+    seed_tasks = {}
     seed_stop = threading.Event()
     nodes = {node.name: node for node, _ in active_nodes}
     outcomes = []
@@ -372,7 +371,8 @@ async def run_cycle(app, active_nodes):
     limit = max(1, min(int(cfg.get('max_jobs_per_cycle', 1)), 10))
     log_event('cycle_start', nodes=len(nodes), max_jobs=limit,
               publish=cfg.get('enable_publish') is True, seed=cfg.get('enable_seed') is True,
-              resume=cfg.get('enable_resume') is True, recheck_wait_seconds=recheck_wait)
+              resume=cfg.get('enable_resume') is True, recheck_wait_seconds=recheck_wait,
+              max_rechecks_per_storage=seed_gate.max_rechecks)
 
     def skip(job, reason, detail=True):
         skipped[reason] += 1
@@ -380,7 +380,7 @@ async def run_cycle(app, active_nodes):
             log_event('job_skip', job, reason=reason)
 
     def at_limit():
-        if len(outcomes) + int(seed_task is not None) >= limit:
+        if len(outcomes) + len(seed_tasks) >= limit:
             log_event('cycle_limit', processed=len(outcomes), max_jobs=limit, remaining=max(0, queued-considered))
             return True
         return False
@@ -407,34 +407,42 @@ async def run_cycle(app, active_nodes):
             outcome['publication_failure'] = current['last_publication_failure']
         outcomes.append(outcome)
 
-    async def finish_seed():
-        nonlocal seed_task, seed_meta, status
-        if seed_task is None:
-            return
-        task, (job, job_started) = seed_task, seed_meta
+    async def finish_seed(task):
+        nonlocal status
+        job, job_started = seed_tasks[task]
         try:
-            try:
-                result, deferred, completed = await asyncio.shield(task)
-            except asyncio.CancelledError:
-                seed_stop.set()
-                try:
-                    await asyncio.shield(task)
-                except Exception as exc:
-                    await record_error(job, exc, job_started, web=False)
-                raise
-            record_result(result, job_started, completed=completed, deferred=deferred)
-            if stopping():
-                status = 'stopped'
+            result, deferred, completed = await asyncio.shield(task)
         except Exception as exc:
             await record_error(job, exc, job_started, web=False)
-        finally:
-            if task.done():
-                seed_task = seed_meta = None
+        else:
+            record_result(result, job_started, completed=completed, deferred=deferred)
+        del seed_tasks[task]
+        if stopping():
+            status = 'stopped'
+
+    async def drain_seeds():
+        async def drain():
+            results = await asyncio.gather(
+                *(finish_seed(task) for task in seed_tasks), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+
+        cleanup = asyncio.create_task(drain())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            seed_stop.set()
+            await asyncio.shield(cleanup)
+            raise
 
     async def seed_in_background(job, client, job_started):
-        nonlocal seed_task, seed_meta
-        # Bound memory and queue depth: one client worker and one web job ahead.
-        await finish_seed()
+        # Keep the client workers bounded and allow one web job ahead.
+        if len(seed_tasks) >= seed_gate.max_rechecks:
+            await asyncio.wait(seed_tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in tuple(seed_tasks):
+            if task.done():
+                await finish_seed(task)
         if stopping():
             record_result(ledger.get(job['id']), job_started)
             return
@@ -444,8 +452,7 @@ async def run_cycle(app, active_nodes):
             result, deferred = await asyncio.to_thread(seed_gate.run, worker, job['id'], client,
                 cfg.get('enable_resume') is True, recheck_wait, stopping)
             return result, deferred, monotonic()
-        seed_meta = (job, job_started)
-        seed_task = asyncio.create_task(run_seed())
+        seed_tasks[asyncio.create_task(run_seed())] = (job, job_started)
         await asyncio.sleep(0)
 
     async def process_job(job, node, *, newly_prepared=False):
@@ -735,7 +742,7 @@ async def run_cycle(app, active_nodes):
             try:
                 try:
                     try:
-                        await finish_seed()
+                        await drain_seeds()
                     finally:
                         if discovery is not None:
                             await discovery.aclose()

@@ -166,6 +166,10 @@ def publication_failure(adapter, error):
             'error_type': type(error).__name__, 'checked_at': stamp()}
 
 
+def is_rechecking_state(state):
+    return str(state).lower().replace(' ', '').replace('_', '').startswith(('checking', 'queuedforchecking'))
+
+
 def request_recheck(client, target):
     result = client.recheck(target)
     if isinstance(result, dict):
@@ -990,8 +994,9 @@ class UploadWorker:
                 raise UploadBlocked('Target save path changed during recheck')
             state = str(row.get('state', '')).lower()
             log_event('recheck_wait', job, status=state, progress=row.get('progress'), amount_left=row.get('amount_left'))
-            if state.startswith('checking'):
-                job = self.ledger.transition(key, {'rechecking'}, 'rechecking', recheck_observed=True)
+            if is_rechecking_state(state):
+                if state.startswith('checking') and not job.get('recheck_observed'):
+                    job = self.ledger.transition(key, {'rechecking'}, 'rechecking', recheck_observed=True)
             elif job.get('recheck_observed') or client.recheck_complete(job['target_hash']):
                 break
             if not wait_for_update(): return self.ledger.get(key)

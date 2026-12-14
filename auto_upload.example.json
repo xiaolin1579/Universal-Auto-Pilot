@@ -6,6 +6,7 @@
     "enable_resume": false,
     "artifact_dir": "upload_artifacts",
     "max_jobs_per_cycle": 1,
+    "max_rechecks_per_storage": 1,
     "recheck_wait_seconds": 120,
     "source_cache_max_mb": 16,
     "summary_interval_seconds": 3600,

@@ -159,6 +159,14 @@ class SingleCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.calls['resume'], 0); self.assertEqual(self.events[-1]['status'], 'stopped')
         self.session.close.assert_awaited_once()
 
+    async def test_client_queued_recheck_does_not_resume_early(self):
+        self.client.phases = ['queuedForChecking']
+        self.client.proof = True
+        result = await self.run_round()
+        self.assertEqual(result[0]['state'], 'rechecking')
+        self.assertFalse(self.job()['recheck_observed'])
+        self.assertEqual(self.client.calls, dict(add=1, recheck=1, resume=0))
+
     async def test_publication_uncertainty_is_only_reconciled_with_reads(self):
         self.site.submit.side_effect = TimeoutError('private response')
         result = await self.run_round()
