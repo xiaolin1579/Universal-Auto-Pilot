@@ -1,22 +1,16 @@
 import asyncio
 import contextlib
-import inspect
 import io
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from auto_upload import UploadBlocked
+from scan_http import ScanResponse
 from torrent_metainfo import bencode, payload_signature
 from upload_sites import BrowserSite
 import test_single_cycle as fixtures
-
-
-class DuplicateBudgetTests(unittest.TestCase):
-    def test_default_budget_is_high_enough_for_full_search(self):
-        params = inspect.signature(BrowserSite.check_duplicates).parameters
-        self.assertEqual(params['max_pages'].default, 100)
-        self.assertEqual(params['max_candidates'].default, 200)
 
 
 class DuplicateDeadlineTests(unittest.IsolatedAsyncioTestCase):
@@ -53,19 +47,99 @@ class DuplicateDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['listing']['torrent_id'], '123')
 
     async def test_complete_empty_search_still_confirms_clear(self):
-        self.adapter.open = AsyncMock(return_value=('<input name="search"><p>No torrents found</p>',
+        self.adapter.open = AsyncMock(return_value=('<input name="search"><h3>Nothing found!</h3>',
             'https://www.bitsuse.com/bs_browse.php'))
         result = await self.adapter.check_duplicates(self.job)
         self.assertEqual((result['status'], result['complete']), ('clear', True))
 
     async def test_pagination_budget_remains_incomplete(self):
-        html = ('<input name="search"><div id="content">No torrents found'
+        html = ('<input name="search"><div id="content"><h3>Nothing found!</h3>'
                 '<a href="bs_browse.php?search=Sample&amp;incldead=1&amp;page=1">2</a></div>')
         self.adapter.open = AsyncMock(return_value=(html, 'https://www.bitsuse.com/bs_browse.php'))
         with patch('upload_sites.duplicate_search_keywords', return_value=['Sample']):
             result = await self.adapter.check_duplicates(self.job, max_pages=1)
         self.assertEqual((result['status'], result['complete']), ('unknown', False))
         self.assertEqual(result['reason'], 'page_budget_exceeded')
+
+    async def test_bitsuse_finds_duplicate_after_the_old_page_limit(self):
+        canonical = bencode({b'info': {b'name': b'sample.bin', b'length': 4,
+                            b'piece length': 4, b'pieces': b'a' * 20}})
+        self.job['content_group_id'] = payload_signature(canonical)
+        self.adapter.cfg['AUTO_UPLOAD']['duplicate_check_timeout_seconds'] = 10
+
+        async def page_response(url):
+            query = parse_qs(urlsplit(url).query)
+            page = int(query.get('page', ['0'])[0])
+            title = 'Sample Feature 2020' if page == 100 else 'Unrelated'
+            next_page = (f'<a href="?page={page + 1}&amp;incldead=1&amp;search=Sample">Next</a>'
+                         if page < 100 else '')
+            return ('<input name="search"><div><table class="torrenttable">'
+                    f'<tr><td><a href="bs_details.php?id={page + 1}">{title}</a></td></tr>'
+                    '</table><a href="?incldead=1&amp;page=0&amp;search=Sample">First</a>'
+                    f'{next_page}</div>', url)
+
+        self.adapter.open = AsyncMock(side_effect=page_response)
+        self.adapter.download_listing = AsyncMock(return_value=canonical)
+        with patch('upload_sites.duplicate_search_keywords', return_value=['Sample']):
+            result = await self.adapter.check_duplicates(self.job)
+        self.assertEqual((result['status'], result['listing']['torrent_id']), ('duplicate', '101'))
+        self.assertEqual(self.adapter.open.await_count, 101)
+        self.adapter.download_listing.assert_awaited_once()
+
+    async def test_bitsuse_notice_without_result_table_is_not_a_verified_empty_search(self):
+        html = '<input name="search"><div class="search-notice">ไม่พบผลที่ตรงทุกคำ แสดงผลใกล้เคียง</div>'
+        self.adapter.open = AsyncMock(return_value=(html, self.adapter.origin + '/bs_browse.php'))
+        result = await self.adapter.check_duplicates(self.job)
+        self.assertEqual(result['reason'], 'empty_result_section_unverified')
+        self.assertFalse(result['complete'])
+
+    async def test_bitsuse_http_reuses_session_and_falls_back_on_unverified_page(self):
+        self.adapter.tab.send = AsyncMock()
+        self.adapter.open = AsyncMock(side_effect=lambda url: ('<input name="search"><h3>Nothing found!</h3>', url))
+        sessions = []
+
+        async def read(_tab, _origin, url, *, session):
+            sessions.append(session)
+            keyword = parse_qs(urlsplit(url).query)['search'][0]
+            value = 'different search' if len(sessions) == 2 else keyword
+            html = f'<a href="/logout.php">Log out</a><input name="search" value="{value}"><h3>Nothing found!</h3>'
+            return ScanResponse(html.encode(), url, {'Content-Type': 'text/html; charset=UTF-8'})
+
+        with patch('upload_sites.duplicate_search_keywords', return_value=['First', 'Second', 'Third']), \
+             patch('scan_http.browser_http_get', side_effect=read):
+            result = await self.adapter.check_duplicates(self.job)
+        self.assertEqual((result['status'], result['pages']), ('clear', 3))
+        self.assertEqual(len(sessions), 2)
+        self.assertIs(sessions[0], sessions[1])
+        self.assertTrue(sessions[0].closed)
+        self.assertEqual(self.adapter.open.await_count, 2)
+
+    async def test_bitsuse_reads_two_pagination_links_in_parallel(self):
+        self.adapter.tab.send = AsyncMock()
+        both_reading = asyncio.Event()
+        reading = set()
+        self.adapter.cfg['AUTO_UPLOAD']['duplicate_check_timeout_seconds'] = 5
+
+        async def read(_tab, _origin, url, *, session):
+            page = int(parse_qs(urlsplit(url).query).get('page', ['0'])[0])
+            pager = ''
+            if page:
+                reading.add(page)
+                if len(reading) == 2:
+                    both_reading.set()
+                await both_reading.wait()
+            else:
+                pager = ''.join(f'<a href="?search=Sample&amp;incldead=1&amp;page={n}">{n}</a>' for n in (1, 2))
+            html = ('<a href="/logout.php">Log out</a><input name="search" value="Sample"><div>'
+                    '<table class="torrenttable"><tr><td>'
+                    f'<a href="bs_details.php?id={page + 1}">Unrelated</a></td></tr></table>{pager}</div>')
+            return ScanResponse(html.encode(), url, {'Content-Type': 'text/html'})
+
+        with patch('upload_sites.duplicate_search_keywords', return_value=['Sample']), \
+             patch('scan_http.browser_http_get', side_effect=read):
+            result = await self.adapter.check_duplicates(self.job)
+        self.assertTrue(both_reading.is_set())
+        self.assertEqual((result['status'], result['pages']), ('clear', 3))
 
     async def test_invalid_deadline_cannot_start_search(self):
         self.adapter._check_duplicates = AsyncMock()

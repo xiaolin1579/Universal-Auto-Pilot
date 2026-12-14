@@ -4,6 +4,7 @@ A failed/ambiguous response falls back to the existing browser path. Nothing her
 adds torrents, changes tracker state, or persists credentials.
 """
 import asyncio
+from contextlib import nullcontext
 import re
 from urllib.parse import urljoin, urlsplit
 
@@ -45,7 +46,7 @@ class ScanResponse:
 
 
 async def browser_http_get(tab, base, url, *, referer=None, headers=None, timeout=5,
-                           max_bytes=MAX_HTML_BYTES, stopped=lambda: False):
+                           max_bytes=MAX_HTML_BYTES, stopped=lambda: False, session=None):
     expected = origin(base)
     if origin(url) != expected or (referer and origin(referer) != expected) or stopped():
         return None
@@ -58,8 +59,10 @@ async def browser_http_get(tab, base, url, *, referer=None, headers=None, timeou
             return None
         request_headers['Referer'] = referer or base
         current = url
-        async with aiohttp.ClientSession(trust_env=True, cookie_jar=aiohttp.DummyCookieJar(),
-                                         timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+        connection = (nullcontext(session) if session is not None else
+                      aiohttp.ClientSession(trust_env=True, cookie_jar=aiohttp.DummyCookieJar(),
+                                            timeout=aiohttp.ClientTimeout(total=timeout)))
+        async with connection as client:
             for _ in range(4):
                 if stopped() or origin(current) != expected:
                     return None
@@ -70,7 +73,7 @@ async def browser_http_get(tab, base, url, *, referer=None, headers=None, timeou
                     if cookie.name in cookies or not isinstance(cookie.value, str):
                         return None
                     cookies[cookie.name] = cookie.value
-                async with session.get(current, cookies=cookies, headers=request_headers, allow_redirects=False) as response:
+                async with client.get(current, cookies=cookies, headers=request_headers, allow_redirects=False) as response:
                     if response.status in (301, 302, 303, 307, 308):
                         location = response.headers.get('Location')
                         if not location:

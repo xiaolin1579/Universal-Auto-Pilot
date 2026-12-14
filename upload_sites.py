@@ -4,6 +4,7 @@ HTML is content, never executable configuration. Hidden tokens stay in the live 
 """
 from auto_upload import UploadBlocked, UploadRejected, effective_rule, upload_title, upload_description, validate_metainfo_size, known_payload_signatures, publication_signature
 import asyncio
+from collections import deque
 import json
 import re
 from pathlib import Path
@@ -342,6 +343,11 @@ def navigation_query(url):
     return values
 
 
+def bitsuse_empty_search(soup):
+    # The fallback banner can say "ไม่พบผลที่ตรงทุกคำ" above a populated table.
+    return any(h.get_text(' ', strip=True) == 'Nothing found!' for h in soup.select('h3'))
+
+
 def source_query(url):
     values = navigation_query(url)
     values.pop('page', None)
@@ -544,12 +550,16 @@ class BrowserSite:
             raise UploadBlocked('Destination form is incomplete: ' + ', '.join(names))
         return self.form
 
-    async def check_duplicates(self, job, max_pages=100, max_candidates=200):
+    async def check_duplicates(self, job, max_pages=None, max_candidates=200):
         # This path only reads search/listing pages and metainfo. A deadline
         # cannot establish absence: incomplete checks must keep publication held.
         seconds = (self.cfg.get('AUTO_UPLOAD') or {}).get('duplicate_check_timeout_seconds', 120)
         if type(seconds) is not int or not 1 <= seconds <= 600:
             raise UploadBlocked('Duplicate check timeout must be an integer from 1 to 600 seconds')
+        if max_pages is None:
+            # Bitsuse can return 67 pages of approximate matches for each
+            # search term. The complete check may use up to four terms.
+            max_pages = 300 if self.site == 'BITSUSE' else 100
         deadline = asyncio.get_running_loop().time() + seconds
         try:
             return await asyncio.wait_for(self._check_duplicates(job, max_pages, max_candidates), timeout=seconds)
@@ -564,6 +574,62 @@ class BrowserSite:
         if self.site == 'TORRENTDD':
             from torrentdd_upload import check_duplicates
             return await check_duplicates(self, job, max_pages, max_candidates)
+        if self.site != 'BITSUSE' or not callable(getattr(self.tab, 'send', None)):
+            return await self._scan_duplicate_pages(job, max_pages, max_candidates, self._open_duplicate_pages)
+
+        import aiohttp
+        from scan_http import browser_http_get
+
+        async with aiohttp.ClientSession(trust_env=True, cookie_jar=aiohttp.DummyCookieJar()) as session:
+            use_http = True
+
+            async def http_page(url):
+                try:
+                    response = await browser_http_get(self.tab, self.origin, url, session=session)
+                    if response is None or 'html' not in response.headers.get('content-type', '').lower():
+                        return None
+                    trusted_url(self.site, response.url)
+                    query = navigation_query(url)
+                    if (urlsplit(response.url).path != urlsplit(url).path
+                            or navigation_query(response.url) != query):
+                        return None
+                    soup = BeautifulSoup(response.text, 'html.parser')
+                    authenticated(soup, self.site, response.url)
+                    search = soup.select_one('input[name="search"]')
+                    if (search is not None and search.get('value') == query['search'][0]
+                            and not soup.select_one('input[type="password"]')
+                            and (soup.select_one('table.torrenttable') or bitsuse_empty_search(soup))):
+                        return soup, response.url
+                except (aiohttp.ClientError, TimeoutError, LookupError, ValueError):
+                    return None
+
+            async def open_search(urls):
+                nonlocal use_http
+                if not use_http:
+                    return await self._open_duplicate_pages(urls)
+                responses = await asyncio.gather(*(http_page(url) for url in urls), return_exceptions=True)
+                pages = []
+                for url, response in zip(urls, responses):
+                    if isinstance(response, BaseException):
+                        raise response
+                    if response is None:
+                        # Keep browser navigation serial on the shared tab.
+                        use_http = False
+                        pages.extend(await self._open_duplicate_pages([url]))
+                    else:
+                        pages.append(response)
+                return pages
+
+            return await self._scan_duplicate_pages(job, max_pages, max_candidates, open_search, batch_size=2)
+
+    async def _open_duplicate_pages(self, urls):
+        pages = []
+        for url in urls:
+            html, current = await self.open(url)
+            pages.append((BeautifulSoup(html, 'html.parser'), current))
+        return pages
+
+    async def _scan_duplicate_pages(self, job, max_pages, max_candidates, open_search, batch_size=1):
         path = SITES[self.site][2][job['target_zone']]
         keywords = duplicate_search_keywords(job['metadata'], self.site)
         if not keywords: raise UploadBlocked('No usable duplicate search keyword')
@@ -573,17 +639,23 @@ class BrowserSite:
         known_signatures = known_payload_signatures(job, source)
         checked = {}; page_count = 0; skipped = set()
         for keyword in keywords:
-            pending = [self.origin + path + '?' + urlencode({'search': keyword, 'incldead': 1})]
-            seen = set()
-            while pending:
-                url = pending.pop(0)
-                if url in seen: continue
-                if page_count >= max_pages: return {'status': 'unknown', 'complete': False, 'reason': 'page_budget_exceeded'}
-                seen.add(url); page_count += 1
+            filters = {'search': keyword, 'incldead': 1}
+            first = self.origin + path + '?' + urlencode(filters)
+            pending = deque([first])
+            queued = {first}
+            loaded = deque()
+            while pending or loaded:
+                if not loaded:
+                    batch = min(batch_size, len(pending), max_pages - page_count)
+                    if batch <= 0:
+                        return {'status': 'unknown', 'complete': False, 'reason': 'page_budget_exceeded',
+                                'pages': page_count, 'candidates_checked': len(checked)}
+                    loaded.extend(await open_search([pending.popleft() for _ in range(batch)]))
+                soup, actual = loaded.popleft()
+                page_count += 1
                 if page_count == 1 or page_count % 10 == 0:
                     from upload_logging import log_event
                     log_event('duplicate_progress', job, pages=page_count, candidates_checked=len(checked))
-                html, actual = await self.open(url); soup = BeautifulSoup(html, 'html.parser')
                 if urlsplit(actual).path != path or not soup.select_one('input[name="search"]'):
                     return {'status': 'unknown', 'complete': False, 'reason': 'search_page_unverified'}
                 candidates = set(); titles = {}
@@ -604,9 +676,19 @@ class BrowserSite:
                         if q.get('search') != [keyword]:
                             return {'status': 'unknown', 'complete': False, 'reason': 'pagination_query_unverified'}
                         trusted_url(self.site, link)
-                        if link not in seen and link not in pending: pending.append(link)
+                        if self.site == 'BITSUSE':
+                            q = navigation_query(link)
+                            page = q.pop('page', [])
+                            if (q != {'search': [keyword], 'incldead': ['1']}
+                                    or len(page) != 1 or not re.fullmatch(r'[0-9]{1,9}', page[0])):
+                                return {'status': 'unknown', 'complete': False, 'reason': 'pagination_query_unverified'}
+                            link = first + ('&page=' + str(int(page[0])) if int(page[0]) else '')
+                        if link not in queued:
+                            pending.append(link)
+                            queued.add(link)
                 # A search form alone does not prove its result section loaded successfully.
-                if not candidates and not re.search(r'ไม่พบ|ไม่มีทอร์เรนต์|ไม่เจอ|No torrents|Nothing found', soup.get_text(' ', strip=True), re.I):
+                if not candidates and not (bitsuse_empty_search(soup) if self.site == 'BITSUSE' else
+                        re.search(r'ไม่พบ|ไม่มีทอร์เรนต์|ไม่เจอ|No torrents|Nothing found', soup.get_text(' ', strip=True), re.I)):
                     return {'status': 'unknown', 'complete': False, 'reason': 'empty_result_section_unverified'}
                 for url in sorted(candidates):
                     if url in checked: continue
