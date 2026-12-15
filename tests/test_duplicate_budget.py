@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 from auto_upload import UploadBlocked
 from scan_http import ScanResponse
 from torrent_metainfo import bencode, payload_signature
-from upload_sites import BrowserSite
+from upload_sites import BrowserSite, candidate_relevant, duplicate_search_keywords
 import test_single_cycle as fixtures
 
 
@@ -153,6 +153,70 @@ class DuplicateDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.adapter._check_duplicates = AsyncMock(side_effect=TimeoutError())
         with self.assertRaises(TimeoutError):
             await self.adapter.check_duplicates(self.job)
+
+
+class DedbitDuplicateTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.adapter = BrowserSite('DEDBIT', SimpleNamespace())
+        root = 'Sample Artist - 2006 - Album Title (FLAC, Dizi) (Wind - Instrumental)'
+        self.metadata = {'title': '[Flac]-' + root, 'root_name': root}
+        self.job = {'id': 'c' * 64, 'target_site': 'DEDBIT', 'target_zone': 'normal',
+                    'metadata': self.metadata, 'content_group_id': 'd' * 64}
+        self.adapter.download_listing = AsyncMock()
+
+    def test_release_year_and_format_notes_are_not_standalone_searches(self):
+        for metadata in (self.metadata, {'root_name': self.metadata['root_name']}):
+            self.assertEqual(duplicate_search_keywords(metadata, 'DEDBIT'),
+                             ['"Sample Artist"', '"Album Title"'])
+            self.assertFalse(candidate_relevant(metadata, 'Different Record (2006)', 'DEDBIT'))
+            self.assertTrue(candidate_relevant(metadata, 'Album Title [Lossless]', 'DEDBIT'))
+
+    def test_year_as_movie_title_is_preserved(self):
+        metadata = {'title': '[Movie]-1917 (2019)', 'root_name': '1917.2019.1080p'}
+        self.assertEqual(duplicate_search_keywords(metadata, 'DEDBIT'), ['"1917"'])
+        self.assertTrue(candidate_relevant(metadata, '1917 (2019)', 'DEDBIT'))
+
+    async def test_second_phrase_finds_album_without_artist_or_year(self):
+        canonical = bencode({b'info': {b'name': b'sample.bin', b'length': 4,
+                            b'piece length': 4, b'pieces': b'a' * 20}})
+        self.job['content_group_id'] = payload_signature(canonical)
+        self.adapter.download_listing.return_value = canonical
+
+        async def page(url):
+            keyword = parse_qs(urlsplit(url).query)['search'][0]
+            if keyword == '"Sample Artist"':
+                return '<input name="search"><h3>Nothing found!</h3>', url
+            self.assertEqual(keyword, '"Album Title"')
+            return ('<input name="search"><table class="torrenttable">'
+                    '<tr><td><a href="details.php?id=11">Other Music 2006</a></td></tr>'
+                    '<tr><td><a href="details.php?id=12">Album Title</a></td></tr></table>', url)
+
+        self.adapter.open = AsyncMock(side_effect=page)
+        result = await self.adapter.check_duplicates(self.job)
+        self.assertEqual((result['status'], result['listing']['torrent_id']), ('duplicate', '12'))
+        self.adapter.download_listing.assert_awaited_once_with('https://www.dedbit.com/details.php?id=12')
+
+    async def test_incomplete_dedbit_page_cannot_clear_a_job(self):
+        html = '<input name="search"><div>ไม่พบผลที่ตรงทุกคำ แสดงผลใกล้เคียง</div>'
+        self.adapter.open = AsyncMock(side_effect=lambda url: (html, url))
+        result = await self.adapter.check_duplicates(self.job)
+        self.assertEqual(result['reason'], 'empty_result_section_unverified')
+        self.assertFalse(result['complete'])
+        self.adapter.download_listing.assert_not_awaited()
+
+    async def test_candidate_progress_is_visible_before_page_ten_and_budget_still_blocks(self):
+        rows = ''.join(f'<tr><td><a href="details.php?id={i}">Sample Artist</a></td></tr>'
+                       for i in range(1, 12))
+        html = f'<input name="search"><table class="torrenttable">{rows}</table>'
+        self.adapter.open = AsyncMock(side_effect=lambda url: (html, url))
+        self.adapter.download_listing.return_value = bencode({b'info': {
+            b'name': b'other.bin', b'length': 4, b'piece length': 4, b'pieces': b'x' * 20}})
+        with patch('upload_logging.log_event') as log:
+            result = await self.adapter.check_duplicates(self.job, max_candidates=10)
+        log.assert_any_call('duplicate_progress', self.job, pages=1, candidates_checked=10)
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['reason'], 'candidate_budget_exceeded')
+        self.assertEqual(self.adapter.download_listing.await_count, 10)
 
 
 class DuplicatePublicationGateTests(unittest.IsolatedAsyncioTestCase):

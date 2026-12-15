@@ -256,17 +256,26 @@ def form_readiness(spec, rule):
             'unknown_fields': unknown, 'missing_confirmations': sorted(missing_ack)}
 
 
-def _name_aliases(metadata):
-    title = re.sub(r'^(?:\[[^\]]+\]\s*[- ]*)+', '', str(metadata.get('title') or ''))
+def _name_aliases(metadata, *, dedbit=False):
+    raw = metadata.get('title') or (metadata.get('root_name') if dedbit else '')
+    title = re.sub(r'^(?:\[[^\]]+\]\s*[- ]*)+', '', str(raw or ''))
     title = re.sub(r'\([^)]*(?:ได้รับไปแล้ว|ดาวน์โหลดแล้ว)[^)]*\)', '', title)
     title = re.split(r'\((?:19|20)\d{2}\)|\b(?:S\d+E\d+|ตอน\s*\d+)', title, maxsplit=1, flags=re.I)[0]
+    if dedbit:
+        # Artist - YYYY - Album (format) (notes - instruments). The release
+        # year alone matches unrelated listings, including every format.
+        # Keep a leading numeric title such as "1917 (2019)" intact.
+        dated = re.fullmatch(r'(.+?)\s+-\s+(?:19|20)\d{2}\s+-\s+(.+)', title.strip())
+        if dated:
+            album = re.sub(r'(?:\s*\([^()]*\))+\s*$', '', dated[2]).strip()
+            title = dated[1] + ' - ' + (album or dated[2])
     return [part.strip(' -[]') for part in re.split(r'\s+-\s+', title) if part.strip(' -[]')]
 
 
 def duplicate_search_keywords(metadata, site=None):
     root = str(metadata.get('root_name') or '')
     terms = search_keywords(root)
-    aliases = _name_aliases(metadata)
+    aliases = _name_aliases(metadata, dedbit=site == 'DEDBIT')
     if site == 'DEDBIT':
         normalized = re.sub(r'[._]+', ' ', root)
         prefix = re.split(r'\b(?:19|20)\d{2}\b|\bS\d+E\d+|\b(?:\d{3,4}p|4K|HDR|WEB)\b', normalized, maxsplit=1, flags=re.I)[0].strip(' -')
@@ -305,7 +314,7 @@ def source_search_keywords(metadata):
     return list(dict.fromkeys(term for term in terms if str(term).strip()))[:8]
 
 
-def candidate_relevant(metadata, candidate_title):
+def candidate_relevant(metadata, candidate_title, site=None):
     root = str(metadata.get('root_name') or '')
     candidate_title = str(candidate_title or '')
     if not candidate_title:
@@ -316,7 +325,7 @@ def candidate_relevant(metadata, candidate_title):
         return bool(re.search(pattern, candidate_title, re.I))
     normalized = re.sub(r'[._]+', ' ', root)
     prefix = re.split(r'\b(?:19|20)\d{2}\b|\bS\d+E\d+|\b(?:\d{3,4}p|4K|HDR|WEB)\b', normalized, maxsplit=1, flags=re.I)[0]
-    aliases = [prefix] + _name_aliases(metadata)
+    aliases = [prefix] + _name_aliases(metadata, dedbit=site == 'DEDBIT')
     stop = {'the','a','an','of','and','in','on','to','by','with','from','movie','series'}
     groups = [[w.casefold() for w in re.findall(r'[^\W_]+', alias) if w.casefold() not in stop and len(w) >= 3] for alias in aliases]
     groups = [g for g in groups if g]
@@ -343,7 +352,7 @@ def navigation_query(url):
     return values
 
 
-def bitsuse_empty_search(soup):
+def explicit_empty_search(soup):
     # The fallback banner can say "ไม่พบผลที่ตรงทุกคำ" above a populated table.
     return any(h.get_text(' ', strip=True) == 'Nothing found!' for h in soup.select('h3'))
 
@@ -598,7 +607,7 @@ class BrowserSite:
                     search = soup.select_one('input[name="search"]')
                     if (search is not None and search.get('value') == query['search'][0]
                             and not soup.select_one('input[type="password"]')
-                            and (soup.select_one('table.torrenttable') or bitsuse_empty_search(soup))):
+                            and (soup.select_one('table.torrenttable') or explicit_empty_search(soup))):
                         return soup, response.url
                 except (aiohttp.ClientError, TimeoutError, LookupError, ValueError):
                     return None
@@ -630,6 +639,8 @@ class BrowserSite:
         return pages
 
     async def _scan_duplicate_pages(self, job, max_pages, max_candidates, open_search, batch_size=1):
+        from upload_logging import log_event
+
         path = SITES[self.site][2][job['target_zone']]
         keywords = duplicate_search_keywords(job['metadata'], self.site)
         if not keywords: raise UploadBlocked('No usable duplicate search keyword')
@@ -654,7 +665,6 @@ class BrowserSite:
                 soup, actual = loaded.popleft()
                 page_count += 1
                 if page_count == 1 or page_count % 10 == 0:
-                    from upload_logging import log_event
                     log_event('duplicate_progress', job, pages=page_count, candidates_checked=len(checked))
                 if urlsplit(actual).path != path or not soup.select_one('input[name="search"]'):
                     return {'status': 'unknown', 'complete': False, 'reason': 'search_page_unverified'}
@@ -687,16 +697,18 @@ class BrowserSite:
                             pending.append(link)
                             queued.add(link)
                 # A search form alone does not prove its result section loaded successfully.
-                if not candidates and not (bitsuse_empty_search(soup) if self.site == 'BITSUSE' else
+                if not candidates and not (explicit_empty_search(soup) if self.site in ('BITSUSE', 'DEDBIT') else
                         re.search(r'ไม่พบ|ไม่มีทอร์เรนต์|ไม่เจอ|No torrents|Nothing found', soup.get_text(' ', strip=True), re.I)):
                     return {'status': 'unknown', 'complete': False, 'reason': 'empty_result_section_unverified'}
                 for url in sorted(candidates):
                     if url in checked: continue
-                    if not any(candidate_relevant(job['metadata'], title) for title in titles.get(url, [''])):
+                    if not any(candidate_relevant(job['metadata'], title, self.site) for title in titles.get(url, [''])):
                         skipped.add(url); continue
                     if len(checked) >= max_candidates: return {'status': 'unknown', 'complete': False, 'reason': 'candidate_budget_exceeded'}
                     canonical = await self.download_listing(url)
                     signature = payload_signature(canonical); checked[url] = signature
+                    if len(checked) % 10 == 0:
+                        log_event('duplicate_progress', job, pages=page_count, candidates_checked=len(checked))
                     status = ('duplicate' if signature in known_signatures else
                               duplicate_payload_status(source, canonical) if source is not None else 'different')
                     if status in ('duplicate', 'possible_duplicate'):
