@@ -98,3 +98,78 @@ class SummaryTests(unittest.IsolatedAsyncioTestCase):
         self.app.CFG['AUTO_UPLOAD']['summary_interval_seconds'] = 0
         await self.notices.flush()
         self.app.send_notify.assert_not_awaited()
+
+
+class ReportTests(unittest.TestCase):
+    def summary(self, jobs, **options):
+        from upload_report import summary_message
+        args = dict(processed=0, limit=8, discovered=0, skipped={}, status='completed')
+        args.update(options)
+        return summary_message(jobs, datetime(2026, 12, 15, 5, 30, tzinfo=timezone.utc), **args)
+
+    def job(self, key, state='draft', **fields):
+        return {'id': key * 64, 'state': state, 'target_site': 'DEDBIT', **fields}
+
+    def test_latest_cycle_separate_from_held_queue(self):
+        jobs = [self.job('a', 'verified'), self.job('b', 'rechecking')]
+        message = self.summary(jobs, processed=4, discovered=1, elapsed_seconds=136.02,
+            outcomes=[{'state': 'seeding'}, {'state': 'rechecking'}, {'state': 'cancelled'},
+                      {'state': 'prepared', 'error': 'private'}],
+            skipped={'storage_recheck_busy': 1, 'terminal_state': 200}, status='browser_unavailable')
+        for text in ('15/12/2026 12:30', 'เบราว์เซอร์ไม่พร้อม', '2 นาที 16 วินาที', '4/8 งาน', 'พบใหม่ 1',
+                     'เริ่ม seed 1', 'ยกเลิก 1', 'ติดปัญหา 1', 'ค้าง 2 งาน', 'รอคิว recheck'):
+            self.assertIn(text, message)
+        self.assertNotIn('private', message)
+        self.assertNotIn('200', message)
+
+    def test_prioritize_exhausted_checks_and_manual_jobs(self):
+        jobs = [self.job('b', 'publication_uncertain', publication_check={'attempts': 2}),
+                self.job('a', 'publication_uncertain', publication_check={'attempts': 6}),
+                self.job('c', 'prepared', publication_retry={'manual_publish_required': True}),
+                self.job('d', 'prepared', duplicate_check={'status': 'unknown'})]
+        message = self.summary(jobs)
+        for text in ('ต้องตรวจสอบ 2 งาน', 'อยู่ในคิว 2 งาน', '6/6', '2/6', 'รอคำสั่ง publish', 'รอตรวจงานซ้ำ'):
+            self.assertIn(text, message)
+        self.assertLess(message.index('a'*12), message.index('b'*12))
+        self.assertNotIn('a'*13, message)
+
+    def test_group_draft_fields_without_private_text(self):
+        jobs = [self.job(key, readiness={'missing_fields': ['c3dub', 'c3sub']}) for key in 'abcde']
+        jobs.append(self.job('f', readiness={'missing_fields': ['<private>'], 'category_issues': [
+            'multiple_release_codes', 'existing_value_conflicts_with_evidence:token=private']},
+            metadata={'title': 'private'}, target_site='private'))
+        message = self.summary(jobs, skipped={'draft_unchanged': 5, 'draft_retry_deferred': 1})
+        for text in ('DEDBIT ×5', 'ภาษาเสียง, ภาษาคำบรรยาย', 'และอีก 2 งาน', 'พบหลายรหัส', '6 งานโดยไม่ใช้โควตา'):
+            self.assertIn(text, message)
+        self.assertNotIn('private', message)
+        self.assertNotIn('d'*12, message)
+
+    def test_large_report_truncates_whole_groups(self):
+        from itertools import combinations
+        jobs = [self.job('a', readiness={'missing_fields': list(names)})
+                for size in range(1, 6) for names in combinations(('c3dub','c3sub','c35res','c41type','c4genre'), size)]
+        message = self.summary(jobs + [self.job('b', 'publication_uncertain', publication_check={'attempts': 6})])
+        self.assertIn('ยังมีอีก', message)
+        self.assertIn('b'*12, message)
+        self.assertEqual(message.count('<b>'), message.count('</b>'))
+        self.assertLess(len(message.encode('utf-16-le')) // 2, 1900)
+
+    def test_job_notice_preserves_full_id_and_corrected_title(self):
+        from upload_notifications import message_for
+        job = self.job('a', field_overrides={'title': 'Corrected <title>'}, metadata={'title': 'old'},
+                       readiness={'missing_fields': ['c35res'], 'invalid_fields': ['c3dub'],
+                                  'category_issues': ['existing_value_conflicts_with_evidence:c3dub']})
+        message = message_for(job, 'Category review requires attention: existing_value_conflicts_with_evidence:c3dub')
+        for text in ('Corrected &lt;title&gt;', 'ความละเอียด (c35res)', 'ค่าไม่ถูกต้อง', 'ภาษาเสียง (c3dub)',
+                     'ค่าในฟอร์มขัดกับหลักฐาน', job['id']):
+            self.assertIn(text, message)
+        self.assertNotIn('old', message)
+
+    def test_uncertain_notice_changes_only_when_manual_check_is_needed(self):
+        from upload_notifications import message_for
+        def notice(attempts):
+            return message_for(self.job('a', 'publication_uncertain', publication_check={'attempts': attempts}),
+                               'Publication result is still unconfirmed; no POST was repeated')
+        self.assertEqual(notice(1), notice(5))
+        self.assertIn('ไม่ส่งอัปโหลดซ้ำ', notice(5))
+        self.assertIn('ครบ 6 ครั้ง', notice(6))

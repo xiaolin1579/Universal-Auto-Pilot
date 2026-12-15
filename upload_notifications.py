@@ -1,13 +1,13 @@
 """Durable, coalesced upload notices sent through the application's notifier."""
 import hashlib
-from collections import Counter
 from datetime import datetime, timedelta
 from html import escape
 import re
 
-from auto_upload import UploadBlocked
+from auto_upload import MAX_PUBLICATION_RECONCILIATIONS, UploadBlocked
 from torrent_store import stamp, utcnow
-from upload_logging import log_event, THAI_TIME
+from upload_logging import log_event
+from upload_report import draft_details, publication_checks, summary_message
 
 
 def safe_error(error, job=None):
@@ -67,36 +67,43 @@ def message_for(job, error=None):
         label = '♻️ Auto Upload: ผูกรายการเดิมที่กำลัง seed แล้ว'
     if not label:
         return None
-    needs_input = job['state'] == 'draft' and error and error.startswith('Destination form is incomplete:')
+    needs_input = job['state'] == 'draft' and error and error.startswith(
+        ('Destination form is incomplete:', 'Category review requires attention:'))
     if error and not needs_input and job['state'] not in ('publication_uncertain', 'submitting', 'adding', 'seed_uncertain', 'verification_failed'):
         label = '⚠️ Auto Upload: งานหยุดรอตรวจสอบ'
     manual_retry = job.get('publication_retry', {}).get('manual_publish_required') is True
     if manual_retry and job['state'] == 'prepared' and not error:
         label = '🔁 Auto Upload: อนุญาตส่งใหม่ รอคำสั่ง publish'
-    lines = ['<b>' + label + '</b>', _text(job.get('metadata', {}).get('title')),
-             'BEARBIT (' + _text(job.get('source_zone')) + ') → ' + _text(job.get('target_site'))
-             + ' (' + _text(job.get('target_zone')) + ')',
-             'โหนด: ' + _text(job.get('source_node')), 'สถานะ: ' + _text(job['state']),
-             'Job: ' + _text(job['id'])]
+    title = (job.get('field_overrides') or {}).get('title') or job.get('metadata', {}).get('title')
+    lines = ['<b>' + label + '</b>', _text(title),
+             'BEARBIT (' + _text(job.get('source_zone'), 20) + ') → ' + _text(job.get('target_site'), 20)
+             + ' (' + _text(job.get('target_zone'), 20) + ')',
+             'โหนด ' + _text(job.get('source_node'), 70) + ' · ' + _text(job['state'], 30)]
     if manual_retry and job['state'] in ('draft', 'prepared'):
         lines.append('ส่งใหม่ด้วยคำสั่ง publish เท่านั้น คิวอัตโนมัติจะยังไม่ส่งงานนี้')
-    if error:
-        lines.append('เหตุผล: ' + ('ข้อมูลแบบฟอร์มยังไม่ครบ จึงยังไม่ได้ส่งอัปโหลด' if needs_input else _text(error, 400)))
+    if error and not needs_input:
+        if error.startswith('Duplicate search incomplete:'):
+            reason = error.partition(':')[2].strip()
+            detail = {'page budget exceeded': 'ครบจำนวนหน้าที่กำหนด',
+                      'candidate budget exceeded': 'ครบจำนวนรายการที่กำหนด'}.get(reason)
+            lines.append('ยังตรวจงานซ้ำไม่ครบ จึงยังไม่ส่งอัปโหลด · ' + (detail or _text(reason, 200)))
+        elif error != 'Publication result is still unconfirmed; no POST was repeated':
+            lines.append('เหตุผล: ' + _text(error, 350))
+    if job['state'] == 'publication_uncertain' and not job.get('listing') and not job.get('target_hash'):
+        if publication_checks(job) >= MAX_PUBLICATION_RECONCILIATIONS:
+            lines.append(f'ตรวจอัตโนมัติครบ {MAX_PUBLICATION_RECONCILIATIONS} ครั้งแล้ว กรุณาเช็กรายการของฉันบนเว็บก่อนส่งซ้ำ')
+        else:
+            lines.append('ระบบจะตรวจหารายการบนเว็บอีกครั้งโดยไม่ส่งอัปโหลดซ้ำ')
     if job['state'] in ('publication_uncertain', 'submitting') and job.get('last_publication_failure'):
         failure = job['last_publication_failure']
         lines.append('ขั้นตอนล่าสุด: ' + _text(failure.get('stage'), 40)
                      + ' | หน้า: ' + _text(failure.get('page_path'), 60))
     if job['state'] == 'draft':
-        readiness = job.get('readiness', {})
-        missing = [str(v) for key in ('missing_fields', 'invalid_fields', 'unknown_fields', 'missing_confirmations')
-                   for v in readiness.get(key, [])]
-        if missing:
-            field_labels = ({'c100type': 'ประเภทเนื้อหา', 'c100type2': 'ประเภทย่อย',
-                             'c100cat': 'ประเทศ/หมวด', 'c182cat': 'ประเทศ/หมวด',
-                             'c184cat': 'ประเทศ/หมวด', 'c184type': 'ประเภทภาพ'}
-                            if job.get('target_site') == 'BITSUSE' else {})
-            names = [field_labels[name] + ' (' + name + ')' if name in field_labels else name for name in missing]
-            lines.append('ข้อมูลที่ต้องตรวจ: ' + _text(', '.join(names)))
+        details = draft_details(job, codes=True)
+        if details:
+            lines.append(_text(' · '.join(details), 350))
+        if not manual_retry and details:
+            lines.append('ยังไม่ได้ส่งงาน แก้ข้อมูลแล้วระบบจะตรวจใหม่')
     url = _listing(job['target_site'], job.get('listing') or {})
     if url:
         lines.append('รายการปลายทาง: ' + url)
@@ -104,6 +111,7 @@ def message_for(job, error=None):
         duplicate = _listing(job['target_site'], job.get('duplicate_check', {}).get('listing') or {})
         if duplicate:
             lines.append('รายการที่พบระหว่างตรวจซ้ำ: ' + duplicate)
+    lines.append('Job: ' + _text(job['id'], 64))
     return '\n'.join(lines)
 
 
@@ -144,7 +152,8 @@ class UploadNotifications:
         except Exception as exc:
             print('[Auto Upload Notify] Queue failed:', type(exc).__name__)
 
-    def record_summary(self, *, processed, discovered, skipped, status):
+    def record_summary(self, *, processed, discovered, skipped, status,
+                       outcomes=(), limit=None, elapsed_seconds=None):
         """Remind about a held queue at most once per interval, across restarts."""
         try:
             interval = self.summary_interval()
@@ -162,32 +171,9 @@ class UploadNotifications:
                     due = True
                 if not due and not note.get('pending'):
                     return
-                counts = Counter(j['state'] for j in jobs)
-                reasons = Counter()
-                for job in jobs:
-                    readiness = job.get('readiness', {})
-                    if any(readiness.get(k) for k in ('missing_fields', 'invalid_fields', 'unknown_fields', 'missing_confirmations')):
-                        reasons['ข้อมูลฟอร์มยังไม่ครบ/ไม่ถูกต้อง'] += 1
-                    if job.get('category_review', {}).get('issues'):
-                        reasons['หมวดหมู่ต้องตรวจสอบ'] += 1
-                    if job.get('duplicate_check', {}).get('status') in ('unknown', 'duplicate', 'possible_duplicate'):
-                        reasons['การตรวจงานซ้ำยังไม่ผ่าน'] += 1
-                    if job.get('publication_retry', {}).get('manual_publish_required') is True:
-                        reasons['รอคำสั่ง publish'] += 1
-                lines = ['<b>📋 Auto Upload: สรุปคิวงาน</b>',
-                         'รอบล่าสุด: ' + now.astimezone(THAI_TIME).strftime('%d/%m/%Y %H:%M'),
-                         'ผลรอบ: ' + _text(status, 40),
-                         f'ประมวลผล {processed} งาน | พบงานใหม่ {discovered} งาน',
-                         f'ค้าง {len(jobs)} งาน: ' + ', '.join(_text(k, 40) + f' {v}' for k, v in sorted(counts.items()))]
-                lines.extend(f'• {reason}: {count} งาน' for reason, count in reasons.items())
-                held = skipped.get('draft_unchanged', 0) + skipped.get('draft_retry_deferred', 0)
-                if held:
-                    lines.append(f'พัก Draft ที่ข้อมูลเดิม {held} งานโดยไม่ใช้โควตา')
-                unavailable = skipped.get('source_node_unavailable', 0)
-                if unavailable:
-                    lines.append(f'• โหนดต้นทางไม่พร้อมในรอบนี้: {unavailable} งาน')
-                lines.append('แต่ละงานอาจติดหลายเงื่อนไข; ยังไม่ส่งงานที่ตรวจไม่ผ่าน')
-                message = '\n'.join(lines)
+                message = summary_message(jobs, now, processed=processed, discovered=discovered,
+                                          skipped=skipped, status=status, outcomes=outcomes,
+                                          limit=limit, elapsed_seconds=elapsed_seconds)
                 note['pending'] = {'fingerprint': hashlib.sha256(message.encode()).hexdigest(),
                                    'message': message, 'queued_at': stamp(now)}
             self.ledger.store.update(update)

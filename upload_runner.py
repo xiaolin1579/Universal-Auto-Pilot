@@ -791,7 +791,8 @@ async def run_cycle(app, active_nodes):
                     if status == 'completed' and getattr(session, '_web_unavailable', False) is True:
                         status = 'browser_unavailable'
                     notices.record_summary(processed=len(outcomes), discovered=discovered,
-                                           skipped=dict(skipped), status=status)
+                                           skipped=dict(skipped), status=status, outcomes=outcomes,
+                                           limit=limit, elapsed_seconds=monotonic() - started)
                     await notices.flush()
         except BaseException as exc:
             status = 'failed'
