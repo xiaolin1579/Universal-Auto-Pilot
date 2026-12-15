@@ -237,6 +237,28 @@ def effective_rule(job):
     return rule
 
 
+def compatible_prepared_rule(job, rules):
+    """Allow a corrected default only when the job already uses that exact value."""
+    if (job.get('state') != 'prepared' or job.get('submission_started_at')
+            or job.get('publication_retry') or job.get('publication_history')):
+        return None
+    old = job['rule']
+    try:
+        active = select_rule(rules, job['metadata'], job['target_site'])
+    except UploadBlocked:
+        return None
+    previous, fields = old.get('fields', {}), active.get('fields', {})
+    if (not isinstance(previous, dict) or previous.keys() != fields.keys()
+            or {**old, 'fields': fields} != active
+            or str(active['target_category']) != job['target_category']):
+        return None
+    changed = {k for k in fields if fields[k] != previous[k]}
+    overrides = job.get('field_overrides', {}).get('fields', {})
+    if not changed or not all(k in overrides and overrides[k] == fields[k] for k in changed):
+        return None
+    return active
+
+
 def write_artifact(directory, job_id, kind, content, filename=None):
     directory = Path(directory).resolve(); directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if filename is not None:
@@ -421,6 +443,16 @@ class UploadLedger:
             job.update(readiness=readiness, state='prepared' if readiness['ready'] else 'draft', updated_at=stamp())
         self.store.update(apply)
         return self.review(key)
+
+    def refresh_prepared_rule(self, expected, rules):
+        def apply(data):
+            current = data['upload_jobs'][expected['id']]
+            replacement = compatible_prepared_rule(current, rules)
+            if replacement is None or not self.same_configuration(current, expected):
+                raise UploadBlocked('Prepared job or category rule changed during refresh')
+            current.update(rule=replacement, updated_at=stamp())
+            return deepcopy(current)
+        return self.store.update(apply)
 
     def confirm_for_publish(self, key):
         """Called only when the operator explicitly enables publication.

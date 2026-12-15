@@ -8,6 +8,15 @@ from upload_runner import UploadSession, upload_browser_needs_images
 
 
 class BlankPageTests(unittest.TestCase):
+    def test_dedbit_public_user_list_cannot_establish_login(self):
+        cfg = {'name': 'DEDBIT', 'username': 'example'}
+        public = '<div>Active users - example</div><form action="takelogin.php"><input type="password"></form>'
+        logout = '<a href="/logout.php">Sign out</a>'
+        self.assertFalse(app._site_session_active(public, cfg))
+        self.assertFalse(app._site_session_active(public + logout, cfg))
+        self.assertFalse(app._site_session_active('Active users - example', cfg))
+        self.assertTrue(app._site_session_active(logout + '<form action="profile.php"><input type="password"></form>', cfg))
+
     def test_reuses_initial_tab(self):
         browser = SimpleNamespace(get=AsyncMock(return_value='page'))
         page = asyncio.run(app.get_blank_page(browser))

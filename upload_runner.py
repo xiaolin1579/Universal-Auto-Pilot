@@ -9,7 +9,7 @@ from upload_logging import log_event
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
-from auto_upload import (UploadLedger, UploadWorker, select_rule, select_rules, PUBLISH_CONFIRMATIONS,
+from auto_upload import (UploadLedger, UploadWorker, select_rule, select_rules, compatible_prepared_rule, PUBLISH_CONFIRMATIONS,
                          MAX_PUBLICATION_RECONCILIATIONS)
 from torrent_metainfo import verify_completed
 from upload_sites import BrowserSite
@@ -362,6 +362,7 @@ async def run_cycle(app, active_nodes):
     status = 'completed'
     source_cache = SourceCache(cache_mb * 1024 * 1024)
     source_errors = set()
+    completed_by_node = {}
     schedule = UploadSchedule(ledger.store)
     discovery = None
     reserved_discovery = False
@@ -479,6 +480,14 @@ async def run_cycle(app, active_nodes):
             client = access.client(node)
             acted = newly_prepared
             if job['state'] in ('draft', 'prepared') and cfg.get('enable_publish') is True and not stopping():
+                # A missing client entry is not proof of deleted files. Defer it
+                # without opening the site or spending a slot on this cycle.
+                if (job['state'] == 'prepared' and not newly_prepared
+                        and job['source_hash'] not in completed_by_node.get(node.name, ())):
+                    source = await asyncio.to_thread(client.inventory, job['source_hash'], missing_ok=True)
+                    if source is None:
+                        skip(job, 'source_torrent_missing')
+                        return
                 log_event('job_start', job, stage='publish')
                 adapter = await session.adapter(job['target_site'])
                 if not stopping():
@@ -508,7 +517,6 @@ async def run_cycle(app, active_nodes):
         paused = 0
         attempts = 0
         first_discovered = discovered
-        completed_by_node = {}
         reason = 'exhausted'
         try:
             # Retain only source identities while web/client work overlaps.
@@ -721,8 +729,16 @@ async def run_cycle(app, active_nodes):
                 skip(job, 'source_node_unavailable')
                 continue
             if not enabled_rule(cfg, job):
-                skip(job, 'rule_disabled_or_changed')
-                continue
+                rules = cfg.get('rules', [])
+                if cfg.get('enable_publish') is not True or not compatible_prepared_rule(job, rules):
+                    skip(job, 'rule_disabled_or_changed')
+                    continue
+                try:
+                    job = await asyncio.to_thread(ledger.refresh_prepared_rule, job, rules)
+                except UploadBlocked:
+                    skip(job, 'rule_refresh_conflict')
+                    continue
+                log_event('stage', job, stage='refresh_prepared_rule')
             schedule.attempted(job)
             await process_job(job, node)
         if at_limit(): return outcomes

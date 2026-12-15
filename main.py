@@ -6723,6 +6723,17 @@ def clear_and_fill(page, selector, text):
     # รอจังหวะให้ระบบหมุนตรวจสอบแป๊บหนึ่ง
     page.wait_for_timeout(1000)
 
+def _site_session_active(content, site_cfg):
+    if site_cfg['name'].upper() == 'DEDBIT':
+        # The public home page lists active usernames alongside a login form.
+        soup = BeautifulSoup(content, 'html.parser')
+        # The private account page also has password fields for profile edits.
+        return (soup.select_one('a[href*="logout.php"]') is not None
+                and soup.select_one('form[action*="takelogin"]') is None)
+    return ('logout.php' in content or '/user/account/logout' in content
+            or site_cfg['username'].lower() in content.lower())
+
+
 async def ensure_site_logged_in(page: uc.Tab, site_cfg: dict) -> bool:
     if page is None:
         print("🚨 ตรวจพบ page เป็น None, ส่งสัญญาณรีเซ็ต...")
@@ -6778,13 +6789,7 @@ async def ensure_site_logged_in(page: uc.Tab, site_cfg: dict) -> bool:
         # หลังจากรอผ่านด่านแล้ว จึงค่อยเช็ค Session ตามปกติ
         content = await page.get_content()
         
-        has_logout_link = False
-        if "logout.php" in content or "/user/account/logout" in content:
-            has_logout_link = True
-
-        is_logged_in = (site_cfg['username'].lower() in content.lower()) or has_logout_link
-        
-        if is_logged_in and len(content) > 1000:
+        if len(content) > 1000 and _site_session_active(content, site_cfg):
             print(f"✅ [{site_key}] Session ยังคงใช้งานได้อยู่")
             return True
 
@@ -6822,13 +6827,7 @@ async def universal_login(page: uc.Tab, site_cfg: dict) -> bool:
         page_content = await page.get_content()
         
         # 🎯 ตรวจสอบปุ่ม Logout สไตล์ nodriver (ค้นหาคำดิบในซอร์สโค้ด ปลอดภัยและเร็วกว่าพึ่ง Selector)
-        has_logout_link = False
-        if "logout.php" in page_content or "/user/account/logout" in page_content:
-            has_logout_link = True
-
-        is_logged_in = (site_cfg['username'].lower() in page_content.lower()) or has_logout_link
-        
-        if is_logged_in and len(page_content) > 1000:
+        if len(page_content) > 1000 and _site_session_active(page_content, site_cfg):
             print(f"✅ [{site_key}] ยืนยันสถานะ: ล็อกอินอยู่แล้ว (Skip Login) ✨")
             return True
             
@@ -6955,10 +6954,13 @@ async def universal_login(page: uc.Tab, site_cfg: dict) -> bool:
             curr_content = await page.get_content()
             curr_url = page.url.lower()
             
-            if "logout" in curr_content.lower() or "login" not in curr_url:
-                print(f"🎉 [{site_key}] ล็อกอินเข้าสู่ระบบสำเร็จเรียบร้อยแล้ว!")
-                # หมายเหตุ: ไม่ต้องเซฟไฟล์ storage_state แล้ว เพราะ nodriver บันทึกเซสชันลง User Data Dir ให้เองแบบถาวรครับ
-                return True
+            if site_key.upper() == 'DEDBIT':
+                if not _site_session_active(curr_content, site_cfg):
+                    return False
+            elif "logout" not in curr_content.lower() and "login" in curr_url:
+                continue
+            print(f"🎉 [{site_key}] ล็อกอินเข้าสู่ระบบสำเร็จเรียบร้อยแล้ว!")
+            return True
 
         return False
         

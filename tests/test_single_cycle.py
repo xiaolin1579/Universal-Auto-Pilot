@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from auto_upload import UploadBlocked, UploadLedger
+from auto_upload import UploadBlocked, UploadLedger, compatible_prepared_rule, effective_rule
 from torrent_metainfo import bencode, create_variant, _extract_torrent_info_hash
 from torrent_store import MappingStore
 from upload_runner import run_cycle
@@ -25,6 +25,7 @@ class Client:
     name = 'seedbox'
     def __init__(self, source, inventory):
         self.source = source; self.row = inventory
+        self.extra_sources = {}
         self.phases = ['checkingUP', 'pausedUP']; self.added = False
         self.proof = False; self.started = False; self.confirm_start = True
         self.calls = dict(add=0, recheck=0, resume=0)
@@ -32,6 +33,7 @@ class Client:
 
     def inventory(self, target, missing_ok=False):
         if target == self.row['hash']: return copy.deepcopy(self.row)
+        if target in self.extra_sources: return copy.deepcopy(self.extra_sources[target])
         if not self.added:
             if missing_ok: return None
             raise UploadBlocked('Target missing')
@@ -421,6 +423,50 @@ class SingleCycleTests(unittest.IsolatedAsyncioTestCase):
         self.prepare(); self.rule['enable'] = False
         self.assertEqual(await self.run_round(), []); self.site.submit.assert_not_awaited()
 
+    async def test_corrected_rule_already_overridden_preserves_title_and_runs_preflight(self):
+        self.rule['fields'] = {'kind': 'old'}
+        self.spec['fields'] = {'kind': {'options': ['new']}}
+        job = self.prepare()
+        self.ledger.configure_job(job['id'], {'fields': {'kind': 'new'}, 'title': 'My title', 'confirmations': {}})
+        previous = self.job()
+        self.rule['fields']['kind'] = 'new'
+        self.site.check_duplicates.side_effect = UploadBlocked('Incomplete')
+        await self.run_round()
+        current = self.job()
+        self.assertEqual(current['rule'], self.rule)
+        self.assertEqual(current['field_overrides'], previous['field_overrides'])
+        self.assertEqual(effective_rule(current), effective_rule(previous))
+        self.site.check_duplicates.assert_awaited_once()
+        self.site.submit.assert_not_awaited()
+
+    async def test_rule_refresh_refuses_changed_values_routes_and_stale_jobs(self):
+        self.rule['fields'] = {'kind': 'old'}
+        self.spec['fields'] = {'kind': {'options': ['new', 'other']}}
+        job = self.prepare()
+        self.ledger.configure_job(job['id'], {'fields': {'kind': 'new'}})
+        expected = self.job()
+        rule = {**self.rule, 'fields': {'kind': 'new'}}
+        for edit in ({'enable': False}, {'target_category': '182'}, {'fields': {}},
+                     {'fields': {'kind': 'other'}}, {'short_description': 'changed'}):
+            self.assertIsNone(compatible_prepared_rule(expected, [{**rule, **edit}]))
+        self.assertIsNone(compatible_prepared_rule(expected, [rule, rule]))
+        self.assertIsNone(compatible_prepared_rule({**expected, 'state': 'submitting'}, [rule]))
+        self.ledger.configure_job(job['id'], {'title': 'Changed'})
+        with self.assertRaises(UploadBlocked):
+            self.ledger.refresh_prepared_rule(expected, [rule])
+        self.assertEqual(self.job()['rule'], self.rule)
+
+    async def test_missing_source_skips_web_and_preserves_slot_for_next_job(self):
+        missing = self.extra_job('b')
+        self.client.extra_sources.clear()
+        ready = self.prepare()
+        self.site.check_duplicates.side_effect = UploadBlocked('Incomplete')
+        result = await self.run_round()
+        self.assertEqual([r['id'] for r in result], [ready['id']])
+        self.assertEqual(self.ledger.get(missing['id'])['state'], 'prepared')
+        self.assertEqual(self.events[-1]['skip_reasons']['source_torrent_missing'], 1)
+        self.session.adapter.assert_awaited_once_with('BITSUSE')
+
     async def test_invalid_wait_configuration_is_rejected_before_opening_a_browser(self):
         for value in (True, -1, 1801, '120', None):
             with self.subTest(value=value):
@@ -435,6 +481,7 @@ class SingleCycleTests(unittest.IsolatedAsyncioTestCase):
         content = bencode(source)
         digest = _extract_torrent_info_hash(content)
         inventory = {**self.inventory, 'hash': digest}
+        self.client.extra_sources[digest] = inventory
         metadata = {**self.metadata, 'infohash': digest}
         return self.ledger.prepare(content, inventory, self.client.files(digest), metadata,
                                    self.rule, self.announce, readiness=self.spec['readiness'], form_schema=self.spec)

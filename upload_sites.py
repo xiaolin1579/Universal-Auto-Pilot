@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, parse_qs, urlencode
 from bs4 import BeautifulSoup, NavigableString
-from torrent_metainfo import _extract_torrent_info_hash, payload_signature, duplicate_payload_status
+from torrent_metainfo import _extract_torrent_info_hash, _extract_torrent_manifest, payload_signature, duplicate_payload_status
 from cross_seed_search import search_keywords
 
 SITES = {
@@ -344,6 +344,22 @@ def candidate_relevant(metadata, candidate_title, site=None):
     return True
 
 
+def _dedbit_row_too_small(anchor, source_bytes):
+    """Reject only a result too small to contain the entire single source file."""
+    row = anchor.find_parent('tr')
+    cells = row.find_all('td', recursive=False) if row else []
+    if (len(cells) != 11 or 'catpic' not in cells[0].get('class', [])
+            or not re.fullmatch(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}', cells[4].get_text(' ', strip=True))):
+        return False
+    size = re.fullmatch(r'(\d{1,6})\.(\d{2})\s*(KB|MB|GB|TB)', cells[6].get_text(' ', strip=True))
+    if not size:
+        return False
+    # Use the larger binary unit and allow a full displayed step for truncation.
+    hundredths = int(size[1] + size[2])
+    unit = {'KB': 1024, 'MB': 1024**2, 'GB': 1024**3, 'TB': 1024**4}[size[3]]
+    return hundredths > 0 and (hundredths + 1) * unit < source_bytes * 100
+
+
 def navigation_query(url):
     values = parse_qs(urlsplit(url).query)
     # Both upload forms append this cache-busting parameter on navigation.
@@ -648,6 +664,11 @@ class BrowserSite:
         if source is not None and _extract_torrent_info_hash(source) != job['source_hash']:
             raise UploadBlocked('Source artifact hash changed during duplicate search')
         known_signatures = known_payload_signatures(job, source)
+        single_bytes = None
+        if self.site == 'DEDBIT' and source and not job.get('repack'):
+            manifest = _extract_torrent_manifest(source)
+            if not manifest['multi_file']:
+                single_bytes = manifest['total_size_bytes']
         checked = {}; page_count = 0; skipped = set()
         for keyword in keywords:
             filters = {'search': keyword, 'incldead': 1}
@@ -668,7 +689,7 @@ class BrowserSite:
                     log_event('duplicate_progress', job, pages=page_count, candidates_checked=len(checked))
                 if urlsplit(actual).path != path or not soup.select_one('input[name="search"]'):
                     return {'status': 'unknown', 'complete': False, 'reason': 'search_page_unverified'}
-                candidates = set(); titles = {}
+                candidates = set(); titles = {}; too_small = {}
                 tables = soup.select('table.torrenttable')
                 for table in tables:
                     for a in table.select('a[href]'):
@@ -677,6 +698,9 @@ class BrowserSite:
                             details = listing_identity(self.site, link)['details_url']
                             candidates.add(details)
                             titles.setdefault(details, []).append(a.get_text(' ', strip=True))
+                            if single_bytes:
+                                too_small[details] = (too_small.get(details, True)
+                                                      and _dedbit_row_too_small(a, single_bytes))
                         except ValueError: pass
                 # Account widgets/recommendations outside the result table are unrelated.
                 pagination = tables[0].parent if tables else soup.select_one('#content')
@@ -702,6 +726,9 @@ class BrowserSite:
                     return {'status': 'unknown', 'complete': False, 'reason': 'empty_result_section_unverified'}
                 for url in sorted(candidates):
                     if url in checked: continue
+                    if too_small.get(url):
+                        skipped.add(url)
+                        continue
                     if not any(candidate_relevant(job['metadata'], title, self.site) for title in titles.get(url, [''])):
                         skipped.add(url); continue
                     if len(checked) >= max_candidates: return {'status': 'unknown', 'complete': False, 'reason': 'candidate_budget_exceeded'}

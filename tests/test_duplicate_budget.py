@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
 import io
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 import unittest
@@ -8,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from auto_upload import UploadBlocked
 from scan_http import ScanResponse
-from torrent_metainfo import bencode, payload_signature
+from torrent_metainfo import bencode, payload_signature, _extract_torrent_info_hash
 from upload_sites import BrowserSite, candidate_relevant, duplicate_search_keywords
 import test_single_cycle as fixtures
 
@@ -217,6 +219,33 @@ class DedbitDuplicateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['complete'])
         self.assertEqual(result['reason'], 'candidate_budget_exceeded')
         self.assertEqual(self.adapter.download_listing.await_count, 10)
+
+    async def test_only_definitely_smaller_rows_skipped_for_single_file(self):
+        def row(i, size):
+            return (f'<tr><td class="catpic"></td><td><a href="details.php?id={i}">Album Title</a></td>'
+                    f'<td></td><td></td><td>2010-02-19<br>00:18:36</td><td></td><td>{size}</td>'
+                    '<td></td><td></td><td></td><td></td></tr>')
+        html = ('<input name="search"><table class="torrenttable">' +
+                ''.join(row(i, s) for i, s in enumerate(['1.50 GB', '3.15 GB', 'unknown', '8.43 GB'], 1))
+                + '</table>')
+        self.adapter.open = AsyncMock(side_effect=lambda url: (html, url))
+        self.adapter.download_listing.return_value = bencode({b'info': {
+            b'name': b'different.bin', b'length': 4, b'piece length': 4, b'pieces': b'b' * 20}})
+        size = 3392044687
+        for multi in (True, False):
+            layout = {b'files': [{b'path': [b'one'], b'length': size}]} if multi else {b'length': size}
+            source = bencode({b'info': {b'name': b'album', **layout,
+                              b'piece length': 2**24, b'pieces': b'a' * (20 * ((size + 2**24 - 1) // 2**24))}})
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'source.torrent'
+                path.write_bytes(source)
+                self.job.update(source_artifact=str(path), source_hash=_extract_torrent_info_hash(source),
+                                content_group_id=payload_signature(source))
+                self.adapter.download_listing.reset_mock()
+                result = await self.adapter.check_duplicates(self.job)
+            self.assertEqual(result['status'], 'clear')
+            checked = [call.args[0].split('=')[-1] for call in self.adapter.download_listing.await_args_list]
+            self.assertEqual(checked, ['1', '2', '3', '4'] if multi else ['2', '3', '4'])
 
 
 class DuplicatePublicationGateTests(unittest.IsolatedAsyncioTestCase):
