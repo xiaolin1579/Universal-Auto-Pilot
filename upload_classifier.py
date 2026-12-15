@@ -63,6 +63,30 @@ def release_codes(value):
                    if m[0].upper() not in TECH_CODES})
 
 
+def _confirmed_video_collection(job, identity, files):
+    """Require explicit display-title confirmation and one distinct video per code."""
+    if identity['kind'] != 'adult' or job.get('target_site') != 'BITSUSE' or not files:
+        return False
+    title = (job.get('field_overrides') or {}).get('title') or ''
+    codes = identity['release_codes']
+    metadata = job['metadata']
+    if not metadata.get('root_name') or not metadata.get('title'):
+        return False
+    if release_codes(title) != codes or release_codes(identity['original_title']) != codes:
+        return False
+    videos = []
+    for item in files:
+        path = PurePosixPath(str(item.get('path', '')))
+        if path.suffix.lower() in PICTURE:
+            continue
+        size = item.get('size_bytes')
+        if (path.suffix.lower() not in VIDEO or type(size) is not int or size <= 0
+                or not re.fullmatch(r'[A-Za-z]{2,10}[-_]\d{2,7}', path.stem)):
+            return False
+        videos.append(path.stem.upper().replace('_', '-'))
+    return sorted(videos) == codes
+
+
 def extract_identity(job):
     metadata = job.get('metadata', {})
     original = clean_text(metadata.get('title') or metadata.get('root_name'))
@@ -163,7 +187,11 @@ def classify_job(job, *, files=None, records=None, references=None, diagnostics=
     # An empty stored schema may mean a failed form read. Only a live, verified
     # form with acknowledgements proves that the category truly has no subfields.
     if not schema and not live_schema_verified: flags.append('destination_schema_unavailable')
-    if len(identity['release_codes']) > 1: flags.append('multiple_release_codes')
+    if len(identity['release_codes']) > 1:
+        if not flags and _confirmed_video_collection(job, identity, files):
+            observations.append({'kind': 'video_collection', 'release_codes': identity['release_codes']})
+        else:
+            flags.append('multiple_release_codes')
 
     def evidence(kind, detail, url=None):
         item = {'kind': kind, 'detail': clean_text(detail, 200)}

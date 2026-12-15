@@ -115,6 +115,36 @@ class ClassifierTests(unittest.TestCase):
         report=classify_job(row,files=[{'path':'sample.mp4'}])
         self.assertIn('origin_requires_review',report['review_flags']);self.assertEqual(report['suggestions'],[])
 
+    def test_explicit_collection_needs_a_unique_video_per_release(self):
+        from category_review import correction_plan
+        row = adult('ABC-123 and ABC-124')
+        row['rule']['fields'] = {'c100cat':'ญี่ปุ่น', 'c100type':'ภาพยนตร์', 'c100type2':'ชาย-หญิง'}
+        row['field_overrides'] = {'title':'ABC-123 + ABC-124 (AI)'}
+        files = [{'path':name, 'size_bytes':10} for name in ('ABC-123.mp4', 'abc-124.mkv', 'preview.jpg')]
+        record = {'kind':'adult', 'url':'https://example.com/item/1', 'release_code':'ABC-123',
+                  'production_country':'US', 'censorship':'uncensored'}
+        report = classify_job(row, files=files, records=[record])
+        self.assertNotIn('multiple_release_codes', report['review_flags'])
+        self.assertTrue(any(o['kind']=='video_collection' for o in report['observations']))
+        self.assertFalse(any(o['kind']=='censorship' for o in report['observations']))
+        self.assertEqual(correction_plan(row, report, True), ({}, []))
+        for invalid in (None, files[:1], files + files[:1], files + [{'path':'extra.mp4', 'size_bytes':1}],
+                        files + [{'path':'extra.zip', 'size_bytes':1}],
+                        [files[0], {'path':'ABC-124.mp4', 'size_bytes':0}],
+                        [files[0], {'path':'ABC-125.mp4', 'size_bytes':10}]):
+            with self.subTest(files=invalid):
+                self.assertIn('multiple_release_codes', classify_job(row, files=invalid)['review_flags'])
+        for override in (None, {'title':'ABC-123'}, {'title':'ABC-123 + ABC-125'}):
+            self.assertIn('multiple_release_codes',
+                          classify_job({**row, 'field_overrides':override}, files=files)['review_flags'])
+        for field in ('title', 'root_name'):
+            incomplete = {**row, 'metadata': {**row['metadata'], field: ''}}
+            self.assertIn('multiple_release_codes', classify_job(incomplete, files=files)['review_flags'])
+        row['metadata']['description'] = 'Leaked'
+        report = classify_job(row, files=files)
+        self.assertIn('origin_requires_review', report['review_flags'])
+        self.assertIn('multiple_release_codes', report['review_flags'])
+
     def test_adult_catalog_needs_exact_single_code(self):
         record={'kind':'adult','provider':'authorized_catalog','url':'https://example.com/item/123',
                 'release_code':'XYZ-123','media_type':'movie','production_country':'Japan'}
