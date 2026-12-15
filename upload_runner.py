@@ -1,5 +1,5 @@
 """Opt-in runtime integration. No website publication unless enable_publish is true."""
-from auto_upload import UploadBlocked
+from auto_upload import DraftBlocked, UploadBlocked
 import asyncio
 import threading
 from collections import Counter
@@ -336,6 +336,9 @@ async def run_cycle(app, active_nodes):
     cache_mb = cfg.get('source_cache_max_mb', 16)
     if type(cache_mb) is not int or not 0 <= cache_mb <= 128:
         raise UploadBlocked('Source cache budget must be an integer from 0 to 128 MiB')
+    draft_retry = cfg.get('draft_retry_seconds', 86400)
+    if type(draft_retry) is not int or not 0 <= draft_retry <= 604800:
+        raise UploadBlocked('Draft retry must be an integer from 0 to 604800 seconds')
     discovery_sources = cfg.get('discovery_max_sources', 20)
     discovery_seconds = cfg.get('discovery_max_seconds', 120)
     if type(discovery_sources) is not int or not 1 <= discovery_sources <= 200:
@@ -346,8 +349,8 @@ async def run_cycle(app, active_nodes):
     ledger = ledger_for(app)
     notices = UploadNotifications(app, ledger)
     from category_review import category_settings
-    worker = UploadWorker(ledger, enable_publish=cfg.get('enable_publish') is True,
-                          category_review=category_settings(cfg, getattr(app, 'BASE_DIR', '.')))
+    settings = category_settings(cfg, getattr(app, 'BASE_DIR', '.'))
+    worker = UploadWorker(ledger, enable_publish=cfg.get('enable_publish') is True, category_review=settings)
     session = UploadSession(app)
     access = ClientAccess(lambda node: client_for(app, node))
     seed_gate = StorageSeedGate(app, ledger, active_nodes, access)
@@ -363,7 +366,7 @@ async def run_cycle(app, active_nodes):
     source_cache = SourceCache(cache_mb * 1024 * 1024)
     source_errors = set()
     completed_by_node = {}
-    schedule = UploadSchedule(ledger.store)
+    schedule = UploadSchedule(ledger.store, settings, draft_retry)
     discovery = None
     reserved_discovery = False
     def stopping():
@@ -396,7 +399,9 @@ async def run_cycle(app, active_nodes):
         log_event('job_result', job, elapsed_seconds=round((completed or monotonic())-job_started, 2))
 
     async def record_error(job, exc, job_started, *, web=True):
-        if web:
+        if isinstance(exc, DraftBlocked):
+            schedule.record_draft(exc.job)
+        elif web:
             await recover_browser(session, exc)
         current = ledger.get(job['id'])
         reason = safe_error(exc, current)
@@ -471,6 +476,7 @@ async def run_cycle(app, active_nodes):
                 from upload_classifier import origin_requires_review
                 if origin_requires_review(job):
                     job = await worker.review_categories(job['id'], None, None)
+                    schedule.record_draft(job)
                     skip(job, 'category_origin_requires_review')
                     notices.record(job, 'Category review requires attention: origin_requires_review')
                     if newly_prepared:
@@ -480,6 +486,10 @@ async def run_cycle(app, active_nodes):
             client = access.client(node)
             acted = newly_prepared
             if job['state'] in ('draft', 'prepared') and cfg.get('enable_publish') is True and not stopping():
+                # Discovery just loaded the form, reviewed categories and confirmed
+                # factual fields. An incomplete draft cannot advance by doing it twice.
+                if newly_prepared and job['state'] == 'draft':
+                    raise DraftBlocked(job)
                 # A missing client entry is not proof of deleted files. Defer it
                 # without opening the site or spending a slot on this cycle.
                 if (job['state'] == 'prepared' and not newly_prepared
@@ -739,6 +749,11 @@ async def run_cycle(app, active_nodes):
                     skip(job, 'rule_refresh_conflict')
                     continue
                 log_event('stage', job, stage='refresh_prepared_rule')
+            if job['state'] == 'draft':
+                reason = schedule.draft_skip_reason(job)
+                if reason:
+                    skip(job, reason)
+                    continue
             schedule.attempted(job)
             await process_job(job, node)
         if at_limit(): return outcomes

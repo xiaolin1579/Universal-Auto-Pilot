@@ -62,8 +62,9 @@ class SummaryTests(unittest.IsolatedAsyncioTestCase):
                              'applied_fields': {}, 'auto_fix': True, 'job_fingerprint': 'a' * 64},
             duplicate_check={'status': 'unknown'},
             metadata={'title': 'private title token=secret'})
-        self.record()
+        self.notices.record_summary(processed=0, discovered=0, skipped={'draft_unchanged': 1}, status='completed')
         message = self.note()['pending']['message']
+        self.assertIn('พัก Draft ที่ข้อมูลเดิม 1 งานโดยไม่ใช้โควตา', message)
         self.assertIn('ค้าง 1 งาน', message)
         for phrase in ('ข้อมูลฟอร์ม', 'หมวดหมู่ต้องตรวจสอบ', 'การตรวจงานซ้ำ'):
             self.assertIn(phrase, message)

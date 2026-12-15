@@ -16,6 +16,21 @@ class UploadBlocked(ValueError):
     """A safe, operator-readable reason that contains no server response or secret."""
 
 
+class DraftBlocked(UploadBlocked):
+    """A completed form/category check left this specific job awaiting input."""
+    def __init__(self, job):
+        self.job = job
+        issues = job.get('readiness', {}).get('category_issues')
+        if issues:
+            message = 'Category review requires attention: ' + ', '.join(issues)
+        else:
+            readiness = job.get('readiness', {})
+            names = [str(name) for group in ('missing_fields', 'invalid_fields', 'unknown_fields', 'missing_confirmations')
+                     for name in readiness.get(group, [])]
+            message = 'Destination form is incomplete: ' + (', '.join(names) or 'inspect the job fields')
+        super().__init__(message)
+
+
 class UploadRejected(UploadBlocked):
     def __init__(self, code, title_limit=None):
         self.code, self.title_limit = code, title_limit
@@ -861,15 +876,12 @@ class UploadWorker:
         if self.category_review.get('enable') is True and job['state'] in ('draft', 'prepared'):
             job = await self.review_categories(key, adapter, client)
             if job['category_review']['issues']:
-                raise UploadBlocked('Category review requires attention: ' + ', '.join(job['category_review']['issues']))
+                raise DraftBlocked(job)
         if self.enable_publish and job['state'] in ('draft', 'prepared'):
             self.ledger.confirm_for_publish(key)
             job = self.ledger.get(key)
         if job['state'] == 'draft':
-            readiness = job.get('readiness', {})
-            names = [str(name) for group in ('missing_fields', 'invalid_fields', 'unknown_fields', 'missing_confirmations')
-                     for name in readiness.get(group, [])]
-            raise UploadBlocked('Destination form is incomplete: ' + (', '.join(names) or 'inspect the job fields'))
+            raise DraftBlocked(job)
         if job['state'] != 'prepared':
             if job['state'] in ('submitting', 'publication_uncertain'):
                 raise UploadBlocked('Uncertain submission requires reconciliation before publication')

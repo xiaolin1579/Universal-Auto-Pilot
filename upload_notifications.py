@@ -180,6 +180,9 @@ class UploadNotifications:
                          f'ประมวลผล {processed} งาน | พบงานใหม่ {discovered} งาน',
                          f'ค้าง {len(jobs)} งาน: ' + ', '.join(_text(k, 40) + f' {v}' for k, v in sorted(counts.items()))]
                 lines.extend(f'• {reason}: {count} งาน' for reason, count in reasons.items())
+                held = skipped.get('draft_unchanged', 0) + skipped.get('draft_retry_deferred', 0)
+                if held:
+                    lines.append(f'พัก Draft ที่ข้อมูลเดิม {held} งานโดยไม่ใช้โควตา')
                 unavailable = skipped.get('source_node_unavailable', 0)
                 if unavailable:
                     lines.append(f'• โหนดต้นทางไม่พร้อมในรอบนี้: {unavailable} งาน')
