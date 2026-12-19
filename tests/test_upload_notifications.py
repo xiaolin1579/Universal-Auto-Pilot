@@ -173,3 +173,15 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(notice(1), notice(5))
         self.assertIn('ไม่ส่งอัปโหลดซ้ำ', notice(5))
         self.assertIn('ครบ 6 ครั้ง', notice(6))
+
+    def test_uncertain_notice_shows_sanitized_failure_detail(self):
+        from upload_notifications import message_for
+        job = self.job('a', 'publication_uncertain', last_publication_failure={
+            'stage': 'await_result', 'page_path': '/takeupload.php',
+            'failure_detail': 'reason token=secret https://example.com/x password=hidden'})
+        message = message_for(job, 'Publication result is still unconfirmed; no POST was repeated')
+        self.assertIn('รายละเอียดจากเว็บ:', message)
+        self.assertIn('[REDACTED]', message)
+        self.assertNotIn('secret', message)
+        self.assertNotIn('hidden', message)
+        self.assertNotIn('example.com', message)

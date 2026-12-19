@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit, parse_qs, urlencode
 from bs4 import BeautifulSoup, NavigableString
 from torrent_metainfo import _extract_torrent_info_hash, _extract_torrent_manifest, payload_signature, duplicate_payload_status
+from upload_logging import safe_failure_detail
 from cross_seed_search import search_keywords
 
 SITES = {
@@ -74,6 +75,19 @@ def upload_failure_page(soup):
     return bool(soup.title
                 and soup.title.get_text(' ', strip=True).casefold().startswith('upload failed!')
                 and any(h.get_text(' ', strip=True).casefold() == 'upload failed!' for h in headings))
+
+
+def upload_failure_detail(html=None, soup=None):
+    """Extract bounded redacted server text from an explicit Upload failed page."""
+    soup = soup or BeautifulSoup(html, 'html.parser')
+    if not upload_failure_page(soup):
+        return None
+    for tag in soup(['script', 'style', 'noscript', 'template', 'input', 'button', 'select', 'textarea']):
+        tag.decompose()
+    root = soup.body or soup
+    text = root.get_text(' ', strip=True)
+    text = re.sub(r'(?i)^\s*(?:upload failed!\s*)+', '', text)
+    return safe_failure_detail(text) or None
 
 
 def known_upload_rejection(html):
@@ -892,6 +906,9 @@ class BrowserSite:
                     raise rejected
                 if upload_failure_page(BeautifulSoup(html, 'html.parser')):
                     self._publication_context['response_code'] = 'upload_failed_unclassified'
+                    detail = upload_failure_detail(html)
+                    if detail:
+                        self._publication_context['failure_detail'] = detail
                     # An unknown server failure does not prove the POST had no side effects.
                     # Keep the job uncertain until its destination listing is checked.
                     raise UploadBlocked('Destination returned Upload failed; inspect the destination before retrying')

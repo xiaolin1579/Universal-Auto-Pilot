@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 import tempfile
 import time
-from upload_logging import log_event
+from upload_logging import log_event, safe_failure_detail
 from torrent_store import infohash, stamp, UPLOAD_STATES as STATES, UPLOAD_HOLD_STATES as HOLD_STATES
 from torrent_metainfo import (_extract_torrent_info_hash, payload_signature,
                               create_variant, verify_completed, UPLOAD_TARGETS,
@@ -175,10 +175,14 @@ def publication_failure(adapter, error):
     paths = {'/upload.php', '/bs_upload.php', '/takeupload.php', '/browse.php', '/bs_browse.php', '/profile.php',
              '/details.php', '/bs_details.php', '/login.php', '/bs_login.php'}
     codes = {'title_too_long', 'upload_failed_unclassified'}
-    return {'response_code': context.get('response_code') if context.get('response_code') in codes else 'unknown',
-            'stage': context.get('stage') if context.get('stage') in stages else 'unknown',
-            'page_path': context.get('page_path') if context.get('page_path') in paths else 'unknown',
-            'error_type': type(error).__name__, 'checked_at': stamp()}
+    failure = {'response_code': context.get('response_code') if context.get('response_code') in codes else 'unknown',
+               'stage': context.get('stage') if context.get('stage') in stages else 'unknown',
+               'page_path': context.get('page_path') if context.get('page_path') in paths else 'unknown',
+               'error_type': type(error).__name__, 'checked_at': stamp()}
+    detail = safe_failure_detail(context.get('failure_detail'))
+    if detail:
+        failure['failure_detail'] = detail
+    return failure
 
 
 def is_rechecking_state(state):
@@ -941,10 +945,12 @@ class UploadWorker:
                 last_submission_failure={'code': exc.code, 'title_limit': exc.title_limit, 'verified_at': stamp()})
             raise
         except BaseException as exc:
+            failure = publication_failure(adapter, exc)
             log_event('job_error', job, state='publication_uncertain',
-                      stage=publication_failure(adapter, exc)['stage'], error_type=type(exc).__name__)
+                      stage=failure['stage'], error_type=type(exc).__name__,
+                      failure_detail=failure.get('failure_detail'))
             self.ledger.transition(key, {'submitting'}, 'publication_uncertain',
-                                   last_publication_failure=publication_failure(adapter, exc))
+                                   last_publication_failure=failure)
             raise
         return await self.verify_publication(key, adapter)
 

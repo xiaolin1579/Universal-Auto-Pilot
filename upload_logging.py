@@ -38,17 +38,28 @@ FIELDS = frozenset({
     'skip_reasons', 'elapsed_seconds', 'complete', 'pages', 'candidates_checked',
     'metainfo_bytes', 'max_file_size', 'files', 'completed', 'total', 'done',
     'progress', 'amount_left', 'listing_id', 'provider', 'piece_size',
-    'recheck_wait_seconds', 'max_rechecks_per_storage',
+    'recheck_wait_seconds', 'max_rechecks_per_storage', 'failure_detail',
 })
 THAI_TIME = timezone(timedelta(hours=7))
 
 
-def _text(value):
+def _text(value, limit=300):
     value = re.sub(r'https?://\S+', '[URL]', str(value), flags=re.I)
     value = re.sub(r'(?i)\b(cookie|authorization)\s*[:=].*', r'\1=[REDACTED]', value)
-    value = re.sub(r'''(?ix)\b(passkey|token|password|secret|csrf|sid)\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)''',
+    value = re.sub(r'(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+', 'Bearer [REDACTED]', value)
+    value = re.sub(r'''(?ix)\b(passkey|token|password|secret|csrf|sid|api[_-]?key|session)\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)''',
                    r'\1=[REDACTED]', value)
-    return re.sub(r'[\x00-\x1f\x7f]+', ' ', value)[:300]
+    return re.sub(r'[\x00-\x1f\x7f]+', ' ', value)[:limit]
+
+
+def safe_failure_detail(value, limit=200):
+    """Bound and redact server-provided failure text before persisting or logging it."""
+    if not isinstance(value, str):
+        return ''
+    text = ' '.join(_text(value, limit).split()).strip()
+    if not text or text.casefold() == 'upload failed!':
+        return ''
+    return text
 
 
 def log_event(event, job=None, **fields):

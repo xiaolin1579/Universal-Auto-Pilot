@@ -98,6 +98,8 @@ def message_for(job, error=None):
         failure = job['last_publication_failure']
         lines.append('ขั้นตอนล่าสุด: ' + _text(failure.get('stage'), 40)
                      + ' | หน้า: ' + _text(failure.get('page_path'), 60))
+        if failure.get('failure_detail'):
+            lines.append('รายละเอียดจากเว็บ: ' + _text(failure['failure_detail'], 200))
     if job['state'] == 'draft':
         details = draft_details(job, codes=True)
         if details:

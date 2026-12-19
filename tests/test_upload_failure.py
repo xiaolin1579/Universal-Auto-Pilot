@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from auto_upload import UploadBlocked, UploadRejected, publication_failure
-from upload_sites import BrowserSite, known_upload_rejection
+from upload_sites import BrowserSite, known_upload_rejection, upload_failure_detail
 
 
 class UploadFailureTests(unittest.IsolatedAsyncioTestCase):
@@ -62,6 +62,55 @@ class UploadFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_failure_text_without_failure_heading_is_not_rejection(self):
         self.assertIsNone(known_upload_rejection(
             '<title>Upload</title><p>Upload failed! Torrent name รับได้ไม่เกิน 80</p>'))
+
+    async def test_unknown_failure_detail_is_sanitized_and_bounded(self):
+        filler = 'detail ' * 80
+        adapter = BrowserSite('BITSUSE', AsyncMock())
+        adapter.tab.evaluate.side_effect = [None, 'https://www.bitsuse.com/takeupload.php']
+        adapter.tab.get_content.return_value = (
+            '<title>Upload failed!</title><script>var secret="hidden-script"</script>'
+            '<h1>Upload failed!</h1><p>Upload failed! token=secret '
+            'https://www.bitsuse.com/takeupload.php?passkey=hidden-passkey ' + filler + '</p>')
+        with patch('upload_sites.asyncio.sleep', new=AsyncMock()):
+            with self.assertRaises(UploadBlocked):
+                await adapter.submit({})
+        context = adapter._publication_context
+        self.assertEqual(context['response_code'], 'upload_failed_unclassified')
+        self.assertIn('failure_detail', context)
+        detail = context['failure_detail']
+        self.assertLessEqual(len(detail), 200)
+        self.assertNotIn('hidden-script', detail)
+        self.assertNotIn('hidden-passkey', detail)
+        self.assertNotIn('secret', detail)
+        self.assertIn('[REDACTED]', detail)
+        self.assertIn('[URL]', detail)
+        failure = publication_failure(adapter, UploadBlocked('x'))
+        self.assertEqual(failure['failure_detail'], detail)
+
+    async def test_generic_failure_page_has_no_noisy_detail(self):
+        adapter = BrowserSite('BITSUSE', AsyncMock())
+        adapter.tab.evaluate.side_effect = [None, 'https://www.bitsuse.com/takeupload.php']
+        adapter.tab.get_content.return_value = (
+            '<title>Upload failed!</title><h1>Upload failed!</h1><p>Upload failed!</p>')
+        with patch('upload_sites.asyncio.sleep', new=AsyncMock()):
+            with self.assertRaises(UploadBlocked):
+                await adapter.submit({})
+        self.assertNotIn('failure_detail', adapter._publication_context)
+        self.assertNotIn('failure_detail', publication_failure(adapter, UploadBlocked('x')))
+        self.assertIsNone(upload_failure_detail(
+            '<title>Upload failed!</title><h1>Upload failed!</h1>'))
+
+    async def test_publication_failure_resanitizes_injected_detail(self):
+        adapter = type('Adapter', (), {'_publication_context': {
+            'response_code': 'upload_failed_unclassified', 'stage': 'await_result',
+            'page_path': '/takeupload.php',
+            'failure_detail': 'reason token=secret https://example.com/x\npassword=hidden'}})()
+        failure = publication_failure(adapter, RuntimeError('token=secret'))
+        self.assertNotIn('secret', str(failure))
+        self.assertNotIn('hidden', str(failure))
+        self.assertNotIn('example.com', str(failure))
+        self.assertIn('[REDACTED]', failure['failure_detail'])
+        self.assertIn('[URL]', failure['failure_detail'])
 
     async def test_diagnostics_only_accept_controlled_codes(self):
         adapter = type('Adapter', (), {'_publication_context': {
