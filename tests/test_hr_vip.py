@@ -57,6 +57,21 @@ class VipParserTests(unittest.TestCase):
             row = BeautifulSoup('<tr><td><span class="' + css + '">Status</span></td></tr>', 'html.parser')
             self.assertEqual(app.extract_hr_status(row), status)
 
+    def test_non_vip_guardian_tables_are_not_treated_as_hr_obligations(self):
+        html = (AUTH + '<div id="myhr"><h1>สถานะ Hit &amp; Run ของฉัน</h1>'
+                '<div class="lhead">ไฟล์ขาดคนปล่อยที่คุณช่วยอยู่สัปดาห์นี้ (122 ไฟล์)</div>'
+                '<table class="t"><tr><th>ไฟล์</th></tr>'
+                '<tr><td><a href="details.php?id=100">Guardian this week</a></td></tr></table>'
+                '<div class="lhead">ไฟล์ขาดคนปล่อยที่คุณเคยโหลดจบ แต่ตอนนี้ไม่ได้ปล่อย</div>'
+                '<table class="t"><tr><th>ไฟล์</th></tr>'
+                '<tr><td><a href="details.php?id=101">Guardian not seeding</a></td></tr></table>'
+                '<div class="lhead">ไฟล์ที่ยัง seed ไม่ครบ (H&amp;R ค้าง 0 / เพดาน 18 รายการ)</div>'
+                '<table class="t"><tr><th>ไฟล์</th></tr>'
+                '<tr><td><a href="details.php?id=4137487">FC2PPV-4137487</a></td></tr></table></div>')
+        page = self.parse(html)
+        self.assertEqual(page.required, {'4137487'})
+        self.assertIsNone(page.exempt)
+
     def test_unknown_vip_layout_missing_badge_conflicts_and_truncated_required_table_fail(self):
         for html in (AUTH + '<div class="vipbox">VIP</div>',
                      vip_page().replace('>ยกเว้น</span>', '>ไม่ทราบ</span>'),

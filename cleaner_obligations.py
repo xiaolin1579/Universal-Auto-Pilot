@@ -36,6 +36,15 @@ class ObligationPage:
     completed: frozenset = frozenset()
 
 
+GUARDIAN_HEADING_MARKERS = ('ขาดคนปล่อย', 'ผู้พิทักษ์', 'สัปดาห์นี้')
+
+
+def _is_guardian_table(table):
+    heading = table.find_previous('div', class_='lhead')
+    text = heading.get_text(' ', strip=True) if heading else ''
+    return any(marker in text for marker in GUARDIAN_HEADING_MARKERS)
+
+
 def _hr_tables(soup):
     root = soup.select_one('#myhr')
     tables = (root or soup).select('table.t')
@@ -43,16 +52,15 @@ def _hr_tables(soup):
     scoped = soup.select_one('div.vipbox') is not None or any(
         'ระหว่าง' in h.get_text() and 'VIP' in h.get_text() for h in headings)
     if not scoped:
-        return [(table, False) for table in tables], None
+        return [(table, False) for table in tables if not _is_guardian_table(table)], None
     if root is None:
         raise UploadBlocked('VIP H&R sections are unverified')
     sections = {}
     for table in root.select('table.t'):
+        if _is_guardian_table(table):
+            continue
         heading = table.find_previous('div', class_='lhead')
         text = heading.get_text(' ', strip=True) if heading else ''
-        # Skip Guardian game tables (new H&R system added these)
-        if 'ขาดคนปล่อย' in text or 'ผู้พิทักษ์' in text or 'สัปดาห์นี้' in text:
-            continue
         if 'ก่อน' in text and 'VIP' in text and 'seed' in text:
             exempt = False
         elif 'ระหว่าง' in text and 'VIP' in text and 'ยกเว้น' in text:
