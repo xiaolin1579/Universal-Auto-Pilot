@@ -50,6 +50,9 @@ def _hr_tables(soup):
     for table in root.select('table.t'):
         heading = table.find_previous('div', class_='lhead')
         text = heading.get_text(' ', strip=True) if heading else ''
+        # Skip Guardian game tables (new H&R system added these)
+        if 'ขาดคนปล่อย' in text or 'ผู้พิทักษ์' in text or 'สัปดาห์นี้' in text:
+            continue
         if 'ก่อน' in text and 'VIP' in text and 'seed' in text:
             exempt = False
         elif 'ระหว่าง' in text and 'VIP' in text and 'ยกเว้น' in text:
