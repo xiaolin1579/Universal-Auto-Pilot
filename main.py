@@ -413,7 +413,12 @@ def _build_mapping_site_zone_registry():
             })
     if not result:
         raise RuntimeError("ไม่สามารถสร้าง Site Zone Registry จาก config.json ได้")
-    return result
+    # Multiple accounts for the same site (e.g. BEARBIT2) share identical
+    # site_group/site_key/zone_id keys; the registry is keyed by that tuple.
+    unique = {}
+    for item in result:
+        unique.setdefault((item["site_group"], item["site_key"], item["zone_id"]), item)
+    return list(unique.values())
 
 
 def _ensure_mapping_zone_schema(data):
