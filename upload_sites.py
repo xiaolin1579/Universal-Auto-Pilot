@@ -630,6 +630,12 @@ class BrowserSite:
             from upload_logging import log_event
             log_event('duplicate_result', job, status='unknown', complete=False, reason='time_budget_exceeded')
             return {'status': 'unknown', 'complete': False, 'reason': 'time_budget_exceeded'}
+        except (ValueError, UnicodeDecodeError):
+            # HTTP-layer parse/decode failures (e.g. bad origin URL, bad charset)
+            # must not crash the publish flow — treat as incomplete check.
+            from upload_logging import log_event
+            log_event('duplicate_result', job, status='unknown', complete=False, reason='http_layer_error')
+            return {'status': 'unknown', 'complete': False, 'reason': 'http_layer_error'}
 
     async def _check_duplicates(self, job, max_pages, max_candidates):
         if self.site == 'TORRENTDD':
