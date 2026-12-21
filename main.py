@@ -6806,6 +6806,10 @@ async def ensure_site_logged_in(page: uc.Tab, site_cfg: dict) -> bool:
             return True
 
         print(f"🔑 [{site_key}] ไม่พบ Session ที่ถูกต้อง -> เริ่มกระบวนการ Login")
+        # DEDBIT ใช้หน้า login ที่มีโครงสร้างต่างจากเว็บอื่น
+        # ส่งงานไปยัง ensure_dedbit_logged_in() ซึ่งรองรับ UI ใหม่ของ DEDBIT แล้ว
+        if site_key.upper() == 'DEDBIT':
+            return await ensure_dedbit_logged_in(page, site_cfg)
         return await universal_login(page, site_cfg)
 
     except Exception as e:
