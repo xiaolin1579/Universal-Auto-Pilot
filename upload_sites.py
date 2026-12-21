@@ -39,7 +39,8 @@ def listing_identity(site, url):
 
 
 def authenticated(soup, site=None, current_url=None):
-    logout = soup.select_one('a[href*="logout.php"]')
+    # The 2026-12 UI exposes logout as a POST form instead of a navigation link.
+    logout = soup.select_one('a[href*="logout.php"]') or soup.select_one('form[action*="logout"]')
     # Bitsuse omits the navigation header on its protected upload form.
     form = soup.select_one('form#frmupload')
     token = form.select_one('input[name="csrf"][value]') if form else None
@@ -203,7 +204,8 @@ def upload_form(site, html, current_url, category):
     if urlsplit(current_url).path != SITES[site][1]:
         raise UploadBlocked('Upload form redirected')
     soup = BeautifulSoup(html, 'html.parser'); authenticated(soup)
-    form = soup.find('form', id='frmupload')
+    # The 2026-12 UI renamed the upload form id; keep accepting the legacy id.
+    form = soup.find('form', id='frmupload') or soup.find('form', id='upform')
     if (not form or form.get('method', '').lower() != 'post'
             or form.get('enctype', '').lower() != 'multipart/form-data'
             or urljoin(current_url, form.get('action', '')) != SITES[site][0] + '/takeupload.php'):
@@ -219,9 +221,15 @@ def upload_form(site, html, current_url, category):
         text = script.string or script.get_text(); m = re.search(r'\bvar\s+subcatHtml\s*=\s*', text)
         if m:
             dynamic, _ = json.JSONDecoder().raw_decode(text[m.end():]); break
-    if not isinstance(dynamic, dict):
-        raise UploadBlocked('Dynamic category definitions missing')
-    extra = BeautifulSoup(dynamic.get(str(category), ''), 'html.parser')
+    if isinstance(dynamic, dict):
+        extra = BeautifulSoup(dynamic.get(str(category), ''), 'html.parser')
+    else:
+        # The 2026-12 UI renders each category's controls inline in a fieldset.
+        group = next((f for f in soup.select('fieldset[data-subcat]')
+                      if f.get('data-subcat') == str(category)), None)
+        if group is None:
+            raise UploadBlocked('Dynamic category definitions missing')
+        extra = group
     fields = {}
     for e in extra.find_all(['input', 'select', 'textarea']):
         name = e.get('name')
@@ -233,7 +241,18 @@ def upload_form(site, html, current_url, category):
     if ack not in ({'ack2', 'ack3'}, {'ack2', 'ack3', 'ack4'}):
         raise UploadBlocked('Unrecognized upload confirmations')
     announce = form.select_one('input[name="passkey"]')
-    if not announce or not announce.get('value'):
+    if announce and announce.get('value'):
+        announce_value = announce['value']
+    else:
+        # The 2026-12 UI keeps the signed announce in a hidden span (#annfull).
+        hidden = soup.select_one('#annfull')
+        announce_value = hidden.get_text(strip=True) if hidden else ''
+        if announce_value:
+            parsed = urlsplit(announce_value)
+            if (parsed.scheme != 'https' or parsed.path != '/announce.php'
+                    or not parse_qs(parsed.query).get('passkey')):
+                announce_value = ''
+    if not announce_value:
         raise UploadBlocked('Destination announce missing')
     limits = form.select('input[name=MAX_FILE_SIZE]')
     limit = None
@@ -242,8 +261,8 @@ def upload_form(site, html, current_url, category):
         if len(limits) != 1 or not re.fullmatch(r'[0-9]{1,12}', value) or int(value) <= 0:
             raise UploadBlocked('Destination metainfo size limit is invalid')
         limit = int(value)
-    return {'announce': announce['value'], 'fields': fields, 'acknowledgements': sorted(ack),
-            'max_file_size': limit}
+    return {'announce': announce_value, 'fields': fields, 'acknowledgements': sorted(ack),
+            'max_file_size': limit, 'form_id': form.get('id')}
 
 
 def form_readiness(spec, rule):
@@ -384,7 +403,10 @@ def navigation_query(url):
 
 def explicit_empty_search(soup):
     # The fallback banner can say "ไม่พบผลที่ตรงทุกคำ" above a populated table.
-    return any(h.get_text(' ', strip=True) == 'Nothing found!' for h in soup.select('h3'))
+    if any(h.get_text(' ', strip=True) == 'Nothing found!' for h in soup.select('h2, h3')):
+        return True
+    # The 2026-12 UI renders an empty result set in a dedicated container.
+    return any(el.get_text(' ', strip=True).startswith('Nothing found!') for el in soup.select('div.empty'))
 
 
 def source_query(url):
@@ -637,7 +659,7 @@ class BrowserSite:
                     search = soup.select_one('input[name="search"]')
                     if (search is not None and search.get('value') == query['search'][0]
                             and not soup.select_one('input[type="password"]')
-                            and (soup.select_one('table.torrenttable') or explicit_empty_search(soup))):
+                            and (soup.select_one('table.torrenttable, table.ttable') or explicit_empty_search(soup))):
                         return soup, response.url
                 except (aiohttp.ClientError, TimeoutError, LookupError, ValueError):
                     return None
@@ -704,7 +726,7 @@ class BrowserSite:
                 if urlsplit(actual).path != path or not soup.select_one('input[name="search"]'):
                     return {'status': 'unknown', 'complete': False, 'reason': 'search_page_unverified'}
                 candidates = set(); titles = {}; too_small = {}
-                tables = soup.select('table.torrenttable')
+                tables = soup.select('table.torrenttable, table.ttable')
                 for table in tables:
                     for a in table.select('a[href]'):
                         link = urljoin(actual, a['href'])
@@ -789,26 +811,49 @@ class BrowserSite:
             from upload_logging import log_event
             log_event('image_rehost_error', job, error_type=type(exc).__name__)
         values.update({a: True for a in self.form['acknowledgements']})
+        # The 2026-12 BITSUSE UI repeats category field names (c100type, c100type2,
+        # c100cat, ...) inside fieldset[data-subcat] blocks for every category.
+        # nodriver does not propagate fieldset.disabled to descendant controls, so
+        # required fields inside inactive fieldsets still fail checkValidity();
+        # clear required from those and from <input type=file> (set via CDP later).
         expr = '''(() => {
-          const f = document.getElementById('frmupload'), values = VALUES;
-          const named = (key) => {
-            const matches = Array.from(f.elements).filter(e => e.name === key);
-            if (matches.length !== 1) throw new Error('Ambiguous form control name');
+          const f = document.getElementById(FORMID), values = VALUES;
+          const t = f.elements.namedItem('type');
+          t.value = values.type;
+          t.dispatchEvent(new Event('change', {bubbles:true}));
+          const activeFs = f.querySelector('fieldset[data-subcat="' + String(values.type) + '"]');
+          const fileInput = f.querySelector('input[type="file"][name="file"]');
+          if (fileInput) fileInput.removeAttribute('required');
+          f.querySelectorAll('fieldset[data-subcat]:not([data-subcat="' + String(values.type) + '"]) [required]').forEach(function(e){ e.removeAttribute('required'); });
+          const findOne = (key, scope) => {
+            let matches;
+            if (Array.isArray(scope)) {
+              matches = scope.filter(e => e.name === key && !e.disabled);
+            } else {
+              matches = Array.from(scope.querySelectorAll('input, select, textarea'))
+                .filter(e => e.name === key && !e.disabled);
+            }
+            if (matches.length !== 1) throw new Error('Ambiguous form control: ' + key + ' (' + matches.length + ' matches)');
             return matches[0];
           };
-          named('type').value = values.type;
-          named('type').dispatchEvent(new Event('change', {bubbles:true}));
-          if (typeof checkcat === 'function') checkcat();
-          for (const [k,v] of Object.entries(values)) {
-            const e = named(k);
-            if (e.type === 'checkbox') e.checked = v === true; else e.value = String(v);
+          const isCategory = (k) => /^c\\d+/.test(k);
+          for (const [k, v] of Object.entries(values)) {
+            let scope = f;
+            if (isCategory(k) && activeFs) scope = activeFs;
+            else scope = Array.from(f.elements).filter(e => !e.closest('fieldset'));
+            const e = findOne(k, scope);
+            if (e.type === 'checkbox') e.checked = v === true;
+            else if (e.tagName === 'SELECT') { e.value = String(v); e.dispatchEvent(new Event('change', {bubbles:true})); }
+            else e.value = String(v);
           }
           return f.checkValidity();
-        })()'''.replace('VALUES', json.dumps(values, ensure_ascii=False))
+        })()'''.replace('VALUES', json.dumps(values, ensure_ascii=False)) \
+              .replace('FORMID', "'" + str(self.form.get('form_id') or 'frmupload') + "'")
         if await self.tab.evaluate(expr) is not True: raise UploadBlocked('Upload form validation failed')
         import nodriver as uc
         root = await self.tab.send(uc.cdp.dom.get_document())
-        node = await self.tab.send(uc.cdp.dom.query_selector(root.node_id, '#frmupload input[type=file][name=file]'))
+        node = await self.tab.send(uc.cdp.dom.query_selector(root.node_id,
+                     '#' + str(self.form.get('form_id') or 'frmupload') + ' input[type=file][name=file]'))
         await self.tab.send(uc.cdp.dom.set_file_input_files([artifact], node_id=node))
 
     def _publication_owned(self, html, current, listing):
@@ -890,7 +935,8 @@ class BrowserSite:
             return await submit(self, job)
         # This is the only publication action. Worker has durably claimed submitting.
         self._publication_context = {'stage': 'submit'}
-        await self.tab.evaluate("document.getElementById('frmupload').requestSubmit()")
+        await self.tab.evaluate("document.getElementById('" + str((self.form or {}).get('form_id') or 'frmupload')
+                                + "').requestSubmit()")
         self._publication_context = {'stage': 'await_result'}
         browse_paths = {'DEDBIT': '/browse.php', 'BITSUSE': '/bs_browse.php'}
         for _ in range(30):

@@ -6730,11 +6730,18 @@ def clear_and_fill(page, selector, text):
 
 def _site_session_active(content, site_cfg):
     if site_cfg['name'].upper() == 'DEDBIT':
-        # The public home page lists active usernames alongside a login form.
         soup = BeautifulSoup(content, 'html.parser')
-        # The private account page also has password fields for profile edits.
-        return (soup.select_one('a[href*="logout.php"]') is not None
-                and soup.select_one('form[action*="takelogin"]') is None)
+        # Legacy UI: logout link present and no login form.
+        if soup.select_one('a[href*="logout.php"]') is not None:
+            return soup.select_one('form[action*="takelogin"]') is None
+        # New UI (2026-12): logged-in users see their username linking to
+        # userdetails.php; the login form is replaced by a userinfo panel.
+        username = site_cfg.get('username', '')
+        if username:
+            for a in soup.select('a[href*="userdetails.php"]'):
+                if a.get_text(strip=True).lower() == username.lower():
+                    return True
+        return False
     return ('logout.php' in content or '/user/account/logout' in content
             or site_cfg['username'].lower() in content.lower())
 
@@ -7263,14 +7270,27 @@ async def ensure_dedbit_logged_in(page, site_cfg=None):
     # 3. เช็คสถานะการ Login
     # nodriver ใช้ .find() ในการหา element แทน .locator()
     my_user = site_cfg.get('username')
-    
+
     # ใช้ xpath หรือ css selector เพื่อหา element
     try: logout_btn = await page.select('a[href*="logout.php"]', timeout=3)
     except Exception: logout_btn = None
-    try: user_text = await page.find(my_user, timeout=3) if logout_btn is None and my_user else None
+    # New UI (2026-12): no logout.php link; detect logged-in state via the
+    # username linking to userdetails.php instead.
+    user_link = None
+    if not logout_btn and my_user:
+        try:
+            links = await page.select('a[href*="userdetails.php"]', timeout=3)
+            for a in links:
+                text = await a.get_text()
+                if text and text.strip().lower() == my_user.lower():
+                    user_link = a
+                    break
+        except Exception:
+            pass
+    try: user_text = await page.find(my_user, timeout=3) if not logout_btn and not user_link and my_user else None
     except Exception: user_text = None
-    
-    is_logged_in = logout_btn is not None or user_text is not None
+
+    is_logged_in = logout_btn is not None or user_link is not None or user_text is not None
 
     if not is_logged_in:
         print(f"🔑 [DEDBIT] พบว่า Session หลุด -> เริ่มการล็อกอินใหม่ที่หน้าแรก")
