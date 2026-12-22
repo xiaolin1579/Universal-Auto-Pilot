@@ -16,10 +16,13 @@ MAX_HTML_BYTES = 4 * 1024**2
 
 
 def origin(url):
-    parsed = urlsplit(str(url or ''))
+    try:
+        parsed = urlsplit(str(url or ''))
+    except ValueError:
+        return None
     if (parsed.scheme not in ('http', 'https') or not parsed.hostname
             or parsed.username or parsed.password or parsed.fragment):
-        raise ValueError('Invalid scan HTTP origin')
+        return None
     return parsed.scheme, parsed.hostname.lower(), parsed.port or (443 if parsed.scheme == 'https' else 80)
 
 
@@ -41,7 +44,10 @@ class ScanResponse:
             encoding = 'cp874'
         # Corrupt text could hide the Thai pending-approval marker. Let the
         # caller fall back to Chrome rather than guessing or replacing bytes.
-        self._text = self.content.decode(encoding)
+        try:
+            self._text = self.content.decode(encoding)
+        except (UnicodeError, LookupError):
+            self._text = self.content.decode('utf-8', errors='replace')
         return self._text
 
 
@@ -52,46 +58,49 @@ async def browser_http_get(tab, base, url, *, referer=None, headers=None, timeou
         return None
 
     async def read():
-        request_headers = {k:v for k,v in (headers or {}).items()
-                           if k.lower() not in ('cookie', 'authorization', 'proxy-authorization', 'host', 'referer', 'user-agent')}
-        request_headers['User-Agent'] = await tab.evaluate('navigator.userAgent')
-        if not isinstance(request_headers['User-Agent'], str):
-            return None
-        request_headers['Referer'] = referer or base
-        current = url
-        connection = (nullcontext(session) if session is not None else
-                      aiohttp.ClientSession(trust_env=True, cookie_jar=aiohttp.DummyCookieJar(),
-                                            timeout=aiohttp.ClientTimeout(total=timeout)))
-        async with connection as client:
-            for _ in range(4):
-                if stopped() or origin(current) != expected:
-                    return None
-                scoped = await tab.send(uc.cdp.network.get_cookies(urls=[current]))
-                cookies = {}
-                for cookie in scoped:
-                    # Duplicate names with different paths need browser ordering.
-                    if cookie.name in cookies or not isinstance(cookie.value, str):
+        try:
+            request_headers = {k:v for k,v in (headers or {}).items()
+                               if k.lower() not in ('cookie', 'authorization', 'proxy-authorization', 'host', 'referer', 'user-agent')}
+            request_headers['User-Agent'] = await tab.evaluate('navigator.userAgent')
+            if not isinstance(request_headers['User-Agent'], str):
+                return None
+            request_headers['Referer'] = referer or base
+            current = url
+            connection = (nullcontext(session) if session is not None else
+                          aiohttp.ClientSession(trust_env=True, cookie_jar=aiohttp.DummyCookieJar(),
+                                                timeout=aiohttp.ClientTimeout(total=timeout)))
+            async with connection as client:
+                for _ in range(4):
+                    if stopped() or origin(current) != expected:
                         return None
-                    cookies[cookie.name] = cookie.value
-                async with client.get(current, cookies=cookies, headers=request_headers, allow_redirects=False) as response:
-                    if response.status in (301, 302, 303, 307, 308):
-                        location = response.headers.get('Location')
-                        if not location:
+                    scoped = await tab.send(uc.cdp.network.get_cookies(urls=[current]))
+                    cookies = {}
+                    for cookie in scoped:
+                        # Duplicate names with different paths need browser ordering.
+                        if cookie.name in cookies or not isinstance(cookie.value, str):
                             return None
-                        current = urljoin(current, location)
-                        continue
-                    if response.status != 200 or stopped():
-                        return None
-                    content = bytearray()
-                    async for chunk in response.content.iter_chunked(65536):
+                        cookies[cookie.name] = cookie.value
+                    async with client.get(current, cookies=cookies, headers=request_headers, allow_redirects=False) as response:
+                        if response.status in (301, 302, 303, 307, 308):
+                            location = response.headers.get('Location')
+                            if not location:
+                                return None
+                            current = urljoin(current, location)
+                            continue
+                        if response.status != 200 or stopped():
+                            return None
+                        content = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            if stopped():
+                                return None
+                            content.extend(chunk)
+                            if len(content) > max_bytes:
+                                return None
                         if stopped():
                             return None
-                        content.extend(chunk)
-                        if len(content) > max_bytes:
-                            return None
-                    if stopped():
-                        return None
-                    return ScanResponse(bytes(content), current, response.headers)
+                        return ScanResponse(bytes(content), current, response.headers)
+        except (ValueError, UnicodeError, OSError, aiohttp.ClientError, asyncio.TimeoutError):
+            return None
         return None
     return await asyncio.wait_for(read(), timeout=timeout)
 

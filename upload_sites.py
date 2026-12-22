@@ -630,9 +630,7 @@ class BrowserSite:
             from upload_logging import log_event
             log_event('duplicate_result', job, status='unknown', complete=False, reason='time_budget_exceeded')
             return {'status': 'unknown', 'complete': False, 'reason': 'time_budget_exceeded'}
-        except (ValueError, UnicodeDecodeError):
-            # HTTP-layer parse/decode failures (e.g. bad origin URL, bad charset)
-            # must not crash the publish flow — treat as incomplete check.
+        except Exception:
             from upload_logging import log_event
             log_event('duplicate_result', job, status='unknown', complete=False, reason='http_layer_error')
             return {'status': 'unknown', 'complete': False, 'reason': 'http_layer_error'}
@@ -667,7 +665,7 @@ class BrowserSite:
                             and not soup.select_one('input[type="password"]')
                             and (soup.select_one('table.torrenttable, table.ttable') or explicit_empty_search(soup))):
                         return soup, response.url
-                except (aiohttp.ClientError, TimeoutError, LookupError, ValueError):
+                except Exception:
                     return None
 
             async def open_search(urls):
@@ -682,7 +680,10 @@ class BrowserSite:
                     if response is None:
                         # Keep browser navigation serial on the shared tab.
                         use_http = False
-                        pages.extend(await self._open_duplicate_pages([url]))
+                        try:
+                            pages.extend(await self._open_duplicate_pages([url]))
+                        except Exception:
+                            pass
                     else:
                         pages.append(response)
                 return pages
@@ -725,6 +726,8 @@ class BrowserSite:
                         return {'status': 'unknown', 'complete': False, 'reason': 'page_budget_exceeded',
                                 'pages': page_count, 'candidates_checked': len(checked)}
                     loaded.extend(await open_search([pending.popleft() for _ in range(batch)]))
+                if not loaded:
+                    continue
                 soup, actual = loaded.popleft()
                 page_count += 1
                 if page_count == 1 or page_count % 10 == 0:

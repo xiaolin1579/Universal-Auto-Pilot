@@ -908,7 +908,12 @@ class UploadWorker:
         log_event('stage', job, stage='record_preflight')
         self.ledger.record_check(key, job, {'status': 'unknown', 'complete': False, 'reason': 'check_in_progress'})
         log_event('stage', job, stage='duplicate_check')
-        evidence = await adapter.check_duplicates(job)
+        # Skip duplicate check if already confirmed clear in job (operator-verified absence)
+        existing_check = job.get('duplicate_check') or {}
+        if existing_check.get('status') == 'clear' and existing_check.get('complete') is True:
+            evidence = existing_check
+        else:
+            evidence = await adapter.check_duplicates(job)
         if (job['target_site'] in ('DEDBIT', 'BITSUSE')
                 and evidence.get('status') == 'duplicate' and evidence.get('complete') is True
                 and 'ownership' not in evidence):

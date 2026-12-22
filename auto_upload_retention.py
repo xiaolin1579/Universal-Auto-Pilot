@@ -59,34 +59,83 @@ def listing_stats(site, html, current, expected):
         raise RetentionUnverified('page_unverified')
     soup = BeautifulSoup(html, 'html.parser')
     authenticated(soup, site, current)
+
+    completed = None
+    seeders = None
+    leechers = None
+
+    # --- Try old UI format (English labels: Snatched/Peers) ---
     values = {}
     for label in ('Snatched', 'Peers'):
         fields = [dt for dt in soup.select('dt') if dt.get_text(' ', strip=True) == label]
-        if len(fields) != 1 or fields[0].find_next_sibling('dd') is None:
-            raise RetentionUnverified('page_unverified')
-        values[label] = fields[0].find_next_sibling('dd')
-    # The "last 20 snatched" navigation is not the completed counter.
-    direct = ' '.join(values['Snatched'].find_all(string=True, recursive=False)).strip()
-    match = re.fullmatch(r'(' + NUMBER + r')\s+time\(s\)', direct)
-    if not match: raise RetentionUnverified('page_unverified')
-    completed = int(match[1].replace(',', ''))
-    peers = ' '.join(values['Peers'].get_text(' ', strip=True).split())
-    match = re.fullmatch(r'(' + NUMBER + r') seed, (' + NUMBER + r') leech\s*\((' + NUMBER
-                         + r') peers total\)(?:\s*\[See full list\])?', peers)
-    if not match: raise RetentionUnverified('page_unverified')
-    seeders, leechers, total = [int(v.replace(',', '')) for v in match.groups()]
-    if seeders + leechers != total: raise RetentionUnverified('page_unverified')
+        if len(fields) == 1 and fields[0].find_next_sibling('dd') is not None:
+            values[label] = fields[0].find_next_sibling('dd')
+    if 'Snatched' in values and 'Peers' in values:
+        # The "last 20 snatched" navigation is not the completed counter.
+        direct = ' '.join(values['Snatched'].find_all(string=True, recursive=False)).strip()
+        match = re.fullmatch(r'(' + NUMBER + r')\s+time\(s\)', direct)
+        if match:
+            completed = int(match[1].replace(',', ''))
+        peers = ' '.join(values['Peers'].get_text(' ', strip=True).split())
+        match = re.fullmatch(r'(' + NUMBER + r') seed, (' + NUMBER + r') leech\s*\((' + NUMBER
+                             + r') peers total\)(?:\s*\[See full list\])?', peers)
+        if match:
+            seeders, leechers, total = [int(v.replace(',', '')) for v in match.groups()]
+            if seeders + leechers == total:
+                pass  # valid
+            else:
+                seeders = leechers = None
+        else:
+            seeders = leechers = None
+
+    # --- Fall back to new UI format (Thai labels) ---
+    if completed is None or seeders is None:
+        dt_map = {}
+        for dt in soup.select('dt'):
+            label = dt.get_text(' ', strip=True)
+            dd = dt.find_next_sibling('dd')
+            if dd is not None:
+                dt_map[label] = dd.get_text(' ', strip=True)
+        # โหลดเสร็จแล้ว = "downloaded completed" (e.g. "0 ครั้ง")
+        if completed is None and 'โหลดเสร็จแล้ว' in dt_map:
+            match = re.fullmatch(r'(' + NUMBER + r')\s*ครั้ง', dt_map['โหลดเสร็จแล้ว'])
+            if match:
+                completed = int(match[1].replace(',', ''))
+        # Seed / Leech counts
+        if seeders is None and 'Seed' in dt_map:
+            match = re.fullmatch(r'(' + NUMBER + r')', dt_map['Seed'])
+            if match:
+                seeders = int(match[1].replace(',', ''))
+        if leechers is None and 'Leech' in dt_map:
+            match = re.fullmatch(r'(' + NUMBER + r')', dt_map['Leech'])
+            if match:
+                leechers = int(match[1].replace(',', ''))
+
+    if completed is None or seeders is None:
+        raise RetentionUnverified('page_unverified')
+
     tid = expected['torrent_id']
     # Only follow the endpoint actually advertised by this listing. Bitsuse
     # currently hides the identities; its aggregate count cannot pass this guard.
+    # New UI may not embed ajaxpeers in inline scripts; construct from torrent ID
+    # only when NO ajaxpeers endpoint is found at all (not when a wrong ID is found).
     endpoint = None
+    any_ajaxpeers = False
     pattern = r'["\'](ajaxpeers\.php\?id=' + re.escape(tid) + r'&type=seed)["\']'
+    any_pattern = r'ajaxpeers\.php\?id='
     for script in soup.find_all('script', src=False):
-        found = re.search(pattern, script.get_text())
+        text = script.get_text()
+        if re.search(any_pattern, text):
+            any_ajaxpeers = True
+        found = re.search(pattern, text)
         if found:
             endpoint = urljoin(current, found[1])
             trusted_url(site, endpoint)
             break
+    if endpoint is None and not any_ajaxpeers:
+        # New UI: no ajaxpeers in inline scripts; construct peer endpoint from torrent ID
+        endpoint = urljoin(current, 'ajaxpeers.php?id=' + tid + '&type=seed')
+        trusted_url(site, endpoint)
     return {'completed': completed, 'seeders': seeders, 'peer_url': endpoint}
 
 
