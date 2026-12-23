@@ -125,11 +125,36 @@ class SharedStatsCollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.snapshot.call_count, 2)
 
     async def test_dedbit_login_uses_the_requested_account(self):
+        guest = ('<html><body><form id="formlogin" action="takelogin.php">'
+                 '<input name="username" type="text"><input name="password" type="password">'
+                 '</form><div>shared uploaded 5 torrents recently</div></body></html>')
         page = SimpleNamespace(url='https://www.bitsuse.com/bs_browse.php', get=AsyncMock(),
-            select=AsyncMock(return_value=None), find=AsyncMock(return_value=None))
+            get_content=AsyncMock(return_value=guest), select=AsyncMock(return_value=None),
+            find=AsyncMock(return_value=None))
         with patch.object(app, 'CFG', {'SITE': [self.config('DEDBIT', 'another')]}), \
              patch.object(app, 'universal_login', new=AsyncMock(return_value=True)) as login:
             self.assertTrue(await app.ensure_dedbit_logged_in(page, self.config('BITSUSE')))
         used = login.call_args.args[1]
         self.assertEqual(used['username'], 'shared'); self.assertEqual(used['name'], 'DEDBIT')
         self.assertEqual(used['base_url'], 'https://www.dedbit.com')
+
+    async def test_dedbit_plain_text_username_mention_is_not_a_session(self):
+        # Regression 2026-12: a guest page whose stats widget mentions the
+        # username as plain text must still log in; the old page.find()
+        # fallback claimed a session and publication died on upload.php.
+        guest = ('<html><body><form id="formlogin" action="takelogin.php">'
+                 '<input name="username" type="text"><input name="password" type="password">'
+                 '</form><span>shared</span></body></html>')
+        page = SimpleNamespace(url='https://www.dedbit.com/index.php', get=AsyncMock(),
+            get_content=AsyncMock(return_value=guest))
+        with patch.object(app, 'universal_login', new=AsyncMock(return_value=False)) as login:
+            self.assertFalse(await app.ensure_dedbit_logged_in(page, self.config('DEDBIT', 'shared')))
+        login.assert_awaited_once()
+
+    async def test_dedbit_logged_in_header_skips_login(self):
+        header = ('<a href="userdetails.php?id=1">shared</a>' + '<!-- pad -->' * 120)
+        page = SimpleNamespace(url='https://www.dedbit.com/index.php', get=AsyncMock(),
+            get_content=AsyncMock(return_value='<html><body>' + header + '</body></html>'))
+        with patch.object(app, 'universal_login', new=AsyncMock(return_value=True)) as login:
+            self.assertTrue(await app.ensure_dedbit_logged_in(page, self.config('DEDBIT', 'shared')))
+        login.assert_not_awaited()

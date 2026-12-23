@@ -7271,30 +7271,15 @@ async def ensure_dedbit_logged_in(page, site_cfg=None):
         await page.get(target_url)
         await asyncio.sleep(2) 
     
-    # 3. เช็คสถานะการ Login
-    # nodriver ใช้ .find() ในการหา element แทน .locator()
-    my_user = site_cfg.get('username')
-
-    # ใช้ xpath หรือ css selector เพื่อหา element
-    try: logout_btn = await page.select('a[href*="logout.php"]', timeout=3)
-    except Exception: logout_btn = None
-    # New UI (2026-12): no logout.php link; detect logged-in state via the
-    # username linking to userdetails.php instead.
-    user_link = None
-    if not logout_btn and my_user:
-        try:
-            links = await page.select('a[href*="userdetails.php"]', timeout=3)
-            for a in links:
-                text = await a.get_text()
-                if text and text.strip().lower() == my_user.lower():
-                    user_link = a
-                    break
-        except Exception:
-            pass
-    try: user_text = await page.find(my_user, timeout=3) if not logout_btn and not user_link and my_user else None
-    except Exception: user_text = None
-
-    is_logged_in = logout_btn is not None or user_link is not None or user_text is not None
+    # 3. เช็คสถานะการ Login — กติกาเข้มงวดเดียวกับรอบสแกน (_site_session_active):
+    # หน้า guest จะต้องมีฟอร์ม takelogin + ช่องรหัสผ่านเสมอ และชื่อผู้ใช้ที่
+    #ปรากฏเป็นข้อความล้วน (วิเจ็ตสถิติ/รายชื่อ peer) หรือลิงก์ userdetails ของ
+    #คนอื่น ห้ามถือว่าล็อกอินแล้ว (2026-12: false positive causing publish fail)
+    content = await page.get_content()
+    soup = BeautifulSoup(content, 'html.parser')
+    guest_page = (soup.select_one('form[action*="takelogin"]') is not None
+                  or soup.select_one('input[type="password"]') is not None)
+    is_logged_in = not guest_page and len(content) > 1000 and _site_session_active(content, site_cfg)
 
     if not is_logged_in:
         print(f"🔑 [DEDBIT] พบว่า Session หลุด -> เริ่มการล็อกอินใหม่ที่หน้าแรก")
