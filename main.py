@@ -4252,8 +4252,12 @@ class QbitNode:
 
                 hashes_to_resume = []
                 for t in torrents:
+                    # OnlyOne's qBittorrent reports stoppedUP/stoppedDL (not
+                    # pausedUP/pausedDL) for torrents it stopped provider-side;
+                    # 2026-12: the missing states left 35 torrents unresumed.
                     if t.get("state") not in [
-                        "pausedUP", "pausedDL", "queuedUP", "queuedDL"
+                        "pausedUP", "pausedDL", "queuedUP", "queuedDL",
+                        "stoppedUP", "stoppedDL"
                     ]:
                         continue
                     torrent_hash = str(t.get("hash") or "").strip()

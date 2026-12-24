@@ -103,6 +103,42 @@ class CleanerSwitchTests(unittest.TestCase):
         self.assertFalse(self.cleaner()._should_remove(2,721,100000,1))
 
 
+class QbitSweeperTests(unittest.TestCase):
+    def run_sweep(self, torrents):
+        node = object.__new__(app.QbitNode)
+        node.name = 'fake'
+        node.url = 'https://client.example'
+        node._execute_request = Mock(side_effect=[
+            SimpleNamespace(status_code=200, json=lambda: torrents)])
+        app.QbitNode._sweeper_force_start(node)
+        return node
+
+    def test_provider_stopped_states_are_resumed_and_cross_seed_exempt(self):
+        # Regression 2026-12: OnlyOne's qBittorrent reports stoppedUP/stoppedDL
+        # (not pausedUP/pausedDL); the old filter resumed nothing. Cross-seed
+        # tagged torrents stay exempt, active torrents stay untouched.
+        torrents = [
+            {'hash': A, 'state': 'stoppedUP', 'tags': '', 'category': ''},
+            {'hash': B, 'state': 'stoppedDL', 'tags': '', 'category': ''},
+            {'hash': 'c' * 40, 'state': 'pausedUP', 'tags': '', 'category': ''},
+            {'hash': 'd' * 40, 'state': 'uploading', 'tags': '', 'category': ''},
+            {'hash': 'e' * 40, 'state': 'stoppedUP', 'tags': 'cross-seed', 'category': ''},
+        ]
+        node = self.run_sweep(torrents)
+        self.assertEqual(node._execute_request.call_count, 2)
+        resume = node._execute_request.call_args_list[1]
+        self.assertTrue(resume.args[1].endswith('/resume'))
+        self.assertEqual(sorted(resume.kwargs['data']['hashes'].split('|')),
+                         sorted([A, B, 'c' * 40]))
+
+    def test_sweeper_sends_no_resume_when_nothing_matches(self):
+        node = self.run_sweep([
+            {'hash': A, 'state': 'uploading', 'tags': '', 'category': ''},
+            {'hash': B, 'state': 'stoppedUP', 'tags': 'Cross_Seed', 'category': ''},
+        ])
+        self.assertEqual(node._execute_request.call_count, 1)
+
+
 class QbitStopTests(unittest.TestCase):
     def run_purge(self, state):
         node=object.__new__(app.QbitNode)
