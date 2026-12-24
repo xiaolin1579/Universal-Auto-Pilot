@@ -4267,13 +4267,20 @@ class QbitNode:
                 
                 if hashes_to_resume:
                     # 2. สั่ง Resume ผ่าน _execute_request
-                    self._execute_request(
-                        'POST',
-                        f"{self.url}/api/v2/torrents/resume", 
-                        data={"hashes": "|".join(hashes_to_resume)},
-                        headers={'Referer': self.url},
-                        timeout=10
-                    )
+                    # start is qBittorrent 5; resume is the older API. Retry only on explicit 404.
+                    # (2026-12: OnlyOne's v5.2.4 returns 404 for /resume, so the
+                    # sweeper silently resumed nothing until this fallback existed.)
+                    for endpoint in ('start', 'resume'):
+                        r = self._execute_request(
+                            'POST',
+                            f"{self.url}/api/v2/torrents/{endpoint}",
+                            data={"hashes": "|".join(hashes_to_resume)},
+                            headers={'Referer': self.url},
+                            timeout=10
+                        )
+                        if r is not None and r.status_code == 404:
+                            continue
+                        break
         except Exception as e:
             # print(f"⚠️ [{self.name}] Sweeper Error: {e}")
             pass

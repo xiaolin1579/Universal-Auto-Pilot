@@ -104,12 +104,13 @@ class CleanerSwitchTests(unittest.TestCase):
 
 
 class QbitSweeperTests(unittest.TestCase):
-    def run_sweep(self, torrents):
+    def run_sweep(self, torrents, post_responses=None):
         node = object.__new__(app.QbitNode)
         node.name = 'fake'
         node.url = 'https://client.example'
-        node._execute_request = Mock(side_effect=[
-            SimpleNamespace(status_code=200, json=lambda: torrents)])
+        responses = [SimpleNamespace(status_code=200, json=lambda: torrents)]
+        responses.extend(post_responses or [SimpleNamespace(status_code=200, text='')])
+        node._execute_request = Mock(side_effect=responses)
         app.QbitNode._sweeper_force_start(node)
         return node
 
@@ -127,9 +128,27 @@ class QbitSweeperTests(unittest.TestCase):
         node = self.run_sweep(torrents)
         self.assertEqual(node._execute_request.call_count, 2)
         resume = node._execute_request.call_args_list[1]
-        self.assertTrue(resume.args[1].endswith('/resume'))
+        # qBittorrent 5 serves /start; /resume is only the legacy fallback.
+        self.assertTrue(resume.args[1].endswith('/start'))
         self.assertEqual(sorted(resume.kwargs['data']['hashes'].split('|')),
                          sorted([A, B, 'c' * 40]))
+
+    def test_sweeper_falls_back_to_legacy_resume_on_explicit_404(self):
+        # Regression 2026-12: OnlyOne's qBittorrent v5.2.4 answers 404 for
+        # /resume; the sweeper must fall back instead of resuming nothing.
+        torrents = [{'hash': A, 'state': 'stoppedUP', 'tags': '', 'category': ''}]
+        node = self.run_sweep(torrents, post_responses=[
+            SimpleNamespace(status_code=404, text='Endpoint does not exist'),
+            SimpleNamespace(status_code=200, text='')])
+        self.assertEqual(node._execute_request.call_count, 3)
+        legacy = node._execute_request.call_args_list[2]
+        self.assertTrue(legacy.args[1].endswith('/resume'))
+
+    def test_sweeper_does_not_retry_after_non_404_failure(self):
+        torrents = [{'hash': A, 'state': 'stoppedUP', 'tags': '', 'category': ''}]
+        node = self.run_sweep(torrents, post_responses=[
+            SimpleNamespace(status_code=500, text='boom')])
+        self.assertEqual(node._execute_request.call_count, 2)
 
     def test_sweeper_sends_no_resume_when_nothing_matches(self):
         node = self.run_sweep([
